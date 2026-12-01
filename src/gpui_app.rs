@@ -32,7 +32,7 @@ pub struct FrameView {
 
 impl Render for FrameView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 窗口级 pointer_move / key 监听：paint 期注册（GPUI 每帧清空重注册），
+        // 窗口级 pointer_move 监听：paint 期注册（GPUI 每帧清空重注册），
         // 事件 JSON 协议与 rust 后端一致（Go Host 翻译层零改动）。
         window.on_mouse_event(|ev: &gpui::MouseMoveEvent, _phase, _window, _app| {
             crate::events::fire_event(
@@ -43,38 +43,98 @@ impl Render for FrameView {
                 f32::from(ev.position.y),
             );
         });
-        window.on_key_event(|ev: &gpui::KeyDownEvent, _phase, _window, _app| {
-            let k = &ev.keystroke;
-            crate::events::fire_event_full(
-                "key",
-                "",
-                if ev.is_held { "repeat" } else { "down" },
-                &crate::events::key_name(&k.key),
-                0.0,
-                0.0,
-                &crate::events::mods_str(k.modifiers),
-                0.0,
-                0.0,
-            );
-        });
 
         let tree = self.mirror.read(cx).root.clone();
-        match tree {
-            Some(root) => render_node(&root, cx),
+        let scene = match tree {
+            Some(root) => render_node(&root, TextInherit::default(), cx),
             None => div().size_full().bg(rgb(0x101014)).into_any_element(),
+        };
+        // 窗口级键盘监听：不能在 render() 里调 window.on_key_event——该 API 只能在
+        // dispatch 节点打开的 paint 上下文调用（DispatchTree::active_node unwrap
+        // panic）。挂到根元素 capture 相：覆盖全窗口、不依赖焦点、单相单次回调。
+        div()
+            .size_full()
+            .capture_key_down(|ev: &gpui::KeyDownEvent, _window, _app| {
+                let k = &ev.keystroke;
+                crate::events::fire_event_full(
+                    "key",
+                    "",
+                    if ev.is_held { "repeat" } else { "down" },
+                    &crate::events::key_name(&k.key),
+                    0.0,
+                    0.0,
+                    &crate::events::mods_str(k.modifiers),
+                    0.0,
+                    0.0,
+                );
+            })
+            .child(scene)
+            .into_any_element()
+    }
+}
+
+/// 文本样式继承链（对齐 rust 后端 TextInherit 语义）：color / font-size /
+/// font-weight 沿祖先链继承，节点自身 props 覆盖继承值。bg / 布局属性不继承。
+#[derive(Clone, Copy)]
+struct TextInherit {
+    color: u32,
+    size: f32,
+    weight: Option<f32>,
+}
+
+impl Default for TextInherit {
+    fn default() -> Self {
+        TextInherit { color: 0xFFFFFF, size: 14.0, weight: None }
+    }
+}
+
+/// 自身 props 覆盖继承值，得到向子节点传递的继承样式。
+fn inherit_from(n: &SceneNode, inh: TextInherit) -> TextInherit {
+    TextInherit {
+        color: n.prop("color").map(parse_hex_color).unwrap_or(inh.color),
+        size: n.px("font-size").unwrap_or(inh.size),
+        weight: n.weight_prop().or(inh.weight),
+    }
+}
+
+/// Fragment 透明摊平（与 rust 后端 paint.rs flat_children 同语义）：组件包装层
+/// 不产生布局盒子，children 直接参与父容器 flex 排版。GPUI 没有
+/// display:contents，用「展开 children」达到同等效果——否则 Row > Card 的
+/// 多层组件包装会让横排退化成竖排（实测踩坑）。
+fn flat_children(n: &SceneNode) -> Vec<&SceneNode> {
+    fn go<'a>(n: &'a SceneNode, out: &mut Vec<&'a SceneNode>) {
+        for c in &n.children {
+            if c.typ == NodeType::Fragment {
+                go(c, out);
+            } else {
+                out.push(c);
+            }
         }
     }
+    let mut out = Vec::new();
+    go(n, &mut out);
+    out
 }
 
 /// 场景树 → GPUI 元素映射（v1 子集：div 布局/背景/圆角/内边距/gap/flex 对齐
 /// + 文本 + click 事件）。未识别属性静默忽略，跟随 GoX 其余后端的容错口径。
-fn render_node(n: &SceneNode, cx: &mut Context<FrameView>) -> AnyElement {
+fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> AnyElement {
+    // Fragment：透明包装，理论上已被 flat_children 展开；直接递归兜底。
+    if n.typ == NodeType::Fragment {
+        let my = inherit_from(n, inh);
+        let mut wrapper = div().flex().flex_direction(flex_direction(n));
+        for c in flat_children(n) {
+            wrapper = wrapper.child(render_node(c, my, cx));
+        }
+        return wrapper.into_any_element();
+    }
     if n.typ == NodeType::Text {
+        let my = inherit_from(n, inh);
         let mut el = div()
-            .text_size(px(n.px("font-size").unwrap_or(14.0)))
-            .text_color(rgb(parse_hex_color(n.prop("color").unwrap_or("#ffffff"))));
-        if let Some(w) = n.weight_prop() {
-            el = el.font_weight(if w >= 600.0 { FontWeight::BOLD } else { FontWeight::NORMAL });
+            .text_size(px(my.size))
+            .text_color(rgb(my.color));
+        if let Some(w) = my.weight {
+            el = el.font_weight(FontWeight(w));
         }
         if !n.text.is_empty() {
             el = el.child(n.text.clone());
@@ -82,6 +142,7 @@ fn render_node(n: &SceneNode, cx: &mut Context<FrameView>) -> AnyElement {
         return el.into_any_element();
     }
 
+    let my = inherit_from(n, inh);
     let mut el = div().flex().flex_direction(flex_direction(n));
     if let Some(w) = n.px("width") {
         el = el.w(px(w));
@@ -116,8 +177,8 @@ fn render_node(n: &SceneNode, cx: &mut Context<FrameView>) -> AnyElement {
     // click 事件：节点声明了 onclick/ontap → 挂 stateful id + on_click，
     // 命中测试交给 GPUI（这正是相对自研 hit 的简化点）。注意 .id() 会把
     // Div 变成 Stateful<Div>（类型变化），所以放在 children 之后收尾。
-    for c in &n.children {
-        el = el.child(render_node(c, cx));
+    for c in flat_children(n) {
+        el = el.child(render_node(c, my, cx));
     }
     if n.events.iter().any(|e| e == "click" || e == "tap") {
         let nid = n.nid;
@@ -149,10 +210,21 @@ fn flex_direction(n: &SceneNode) -> gpui::FlexDirection {
 }
 
 impl SceneNode {
-    /// font-weight 属性（数值）。
+    /// font-weight / weight 属性（对齐 rust 后端 font_weight_from_props 语义）：
+    /// "bold"/"bolder"→700、"normal"/"lighter"→400、数值 clamp(100..900)。
     fn weight_prop(&self) -> Option<f32> {
-        self.prop("font-weight")
-            .and_then(|v| v.trim().parse::<f32>().ok())
+        let raw = self.prop("font-weight").or(self.prop("weight"))?;
+        let t = raw.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            return None;
+        }
+        if t == "bold" || t == "bolder" {
+            return Some(700.0);
+        }
+        if t == "normal" || t == "lighter" {
+            return Some(400.0);
+        }
+        t.trim_end_matches("px").parse::<f32>().ok().map(|v| v.clamp(100.0, 900.0))
     }
 }
 
