@@ -67,6 +67,43 @@ impl SceneNode {
         self.props.get(k).map(|s| s.as_str())
     }
 
+    /// 按 nid 深度优先查找可变引用（nid=0 =「无」，直接 None）。
+    pub fn find_mut(&mut self, nid: u64) -> Option<&mut SceneNode> {
+        if nid == 0 {
+            return None;
+        }
+        if self.nid == nid {
+            return Some(self);
+        }
+        for c in &mut self.children {
+            if let Some(found) = c.find_mut(nid) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// 直接子节点中 nid 的位置（0 = 末尾锚点/无目标，返回 None）。
+    pub(crate) fn child_index_nid(&self, nid: u64) -> Option<usize> {
+        if nid == 0 {
+            return None;
+        }
+        self.children.iter().position(|c| c.nid == nid)
+    }
+
+    /// 在 nid 之前插入子树；nid=0（NoNode）追加末尾。返回是否成功。
+    pub(crate) fn insert_child_before(&mut self, child: SceneNode, before: u64) -> bool {
+        if before == 0 {
+            self.children.push(child);
+            return true;
+        }
+        if let Some(pos) = self.child_index_nid(before) {
+            self.children.insert(pos, child);
+            return true;
+        }
+        false
+    }
+
     /// px 值解析（"16"/"16px"）。
     pub fn px(&self, k: &str) -> Option<f32> {
         self.prop(k)

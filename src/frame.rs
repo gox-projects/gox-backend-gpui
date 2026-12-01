@@ -1,10 +1,11 @@
 //! 镜像树状态 + GRX 帧应用（纯逻辑，无 GPUI 类型，便于单测）。
 //!
-//! v1 边界：只支持全量帧（GRX1/GRX3）。delta 帧解析失败 → 记录错误并由
-//! 调用方回传（Host 侧协议对「无基线失败」有全量重发兜底）；delta patch
-//! 从 gox-backend/rust 移植是 M2 任务。
+//! 帧分派：先试增量（GRX2/GRX3D magic）→ DeltaView patch 现有镜像树；
+//! 再试全量（GRX1/GRX3）→ 重建镜像树。增量失败（无基线/解析错）→ 记录错误
+//! 返回 Err，由 Host 侧全量重发兜底（协议既定语义）。
 
 use crate::binprotocol::FrameView;
+use crate::delta::DeltaView;
 use crate::mirror::SceneNode;
 use std::sync::Arc;
 
@@ -18,8 +19,20 @@ pub struct Mirror {
 }
 
 impl Mirror {
-    /// 应用一帧（全量 GRX1/GRX3）。成功返回 Ok 并更新镜像树。
+    /// 应用一帧（全量 GRX1/GRX3 或增量 GRX2/GRX3D）。成功返回 Ok。
     pub fn apply_frame(&mut self, bytes: &[u8]) -> Result<(), String> {
+        // 增量优先：GRX2/GRX3D magic 与全量帧不同，先于全量解析。
+        if let Some(dv) = DeltaView::parse(bytes) {
+            let Some(root) = self.root.as_mut() else {
+                return Err("delta without baseline".to_string());
+            };
+            // Arc::make_mut：引用计数>1 时克隆一次，patch 不会影响旧共享。
+            let tree = Arc::make_mut(root);
+            dv.apply(tree);
+            self.applied += 1;
+            self.last_error = None;
+            return Ok(());
+        }
         match Self::parse_full_frame(bytes) {
             Ok((w, h, root)) => {
                 self.frame_w = w;
@@ -37,9 +50,8 @@ impl Mirror {
     }
 
     fn parse_full_frame(bytes: &[u8]) -> Result<(u32, u32, Arc<SceneNode>), String> {
-        let view = FrameView::parse(bytes).ok_or_else(|| {
-            "invalid frame (bad magic/length; delta frames unsupported in v1)".to_string()
-        })?;
+        let view = FrameView::parse(bytes)
+            .ok_or_else(|| "invalid frame (bad magic/length)".to_string())?;
         let (w, h) = (view.width, view.height);
         let root = SceneNode::from_frame(&view).ok_or("empty frame")?;
         Ok((w, h, Arc::new(root)))
@@ -47,7 +59,7 @@ impl Mirror {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::binprotocol::{FrameView as FV, NodeType};
     const MAGIC: u32 = 0x3158_5247; // "GRX1"（与 binprotocol 内部一致）
@@ -63,7 +75,7 @@ mod tests {
         off
     }
 
-    fn encode_frame() -> Vec<u8> {
+    pub(crate) fn encode_frame() -> Vec<u8> {
         const HEADER: usize = 24;
         const NODE_SZ: usize = 32;
         const PROP_SZ: usize = 12;

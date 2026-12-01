@@ -46,8 +46,11 @@ gox-backend/rust 一致：kind / node_id / event / text / x / y / mods）。
 
 ## v1 边界（诚实声明）
 
-- **只支持全量帧**：delta 帧解析失败会记录错误（Host 侧协议对"无基线失败"
-  有全量重发兜底）。delta patch 从 gox-backend/rust 移植是 M2 任务。
+- **增量 delta 已支持（M2 完成）**：GRX2（字符串池 id）/ GRX3D（u64 直传）
+  增量帧 patch 镜像树，动作语义与 gox-backend/rust 完全同源：SetAttr /
+  SetText / SetHandle / InsertBefore / RemoveChild / MoveChild /
+  ReplaceChildren；目标缺失的动作丢弃（Host 全量重发兜底），无基线时 delta
+  报错回落全量。
 - 渲染子集：div 布局（flex 方向/背景/圆角/内边距/gap/对齐）+ 文本
   （字号/颜色/字重）+ click 事件。图片、滚动、输入框、渐变、阴影、
   overflow、sticky 等待补。
