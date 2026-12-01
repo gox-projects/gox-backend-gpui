@@ -11,6 +11,7 @@
 //! - gxgpui_window_close(handle)
 
 pub mod binprotocol;
+pub mod canvas;
 pub mod delta;
 pub mod events;
 pub mod frame;

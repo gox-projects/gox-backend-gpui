@@ -8,13 +8,14 @@
 //! Go Host 侧协议（GRX 全量帧 + C ABI）不变。
 
 use crate::frame::Mirror;
-use crate::mirror::{parse_hex_color, SceneNode};
+use crate::mirror::SceneNode;
 use crate::binprotocol::NodeType;
 use futures::{channel::mpsc, StreamExt};
 use gpui::{
-    div, px, rgb, AnyElement, App, AppContext, AsyncApp, Bounds, ClickEvent, Context, ElementId,
-    Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    Size, StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    canvas as gpui_canvas, div, px, rgb, rgba, AnyElement, App, AppContext, AsyncApp,
+    Bounds, ClickEvent, Context, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, Size, StatefulInteractiveElement, Styled, TitlebarOptions,
+    Window, WindowBounds, WindowOptions,
 };
 
 /// 应用线程消息。
@@ -84,14 +85,17 @@ struct TextInherit {
 
 impl Default for TextInherit {
     fn default() -> Self {
-        TextInherit { color: 0xFFFFFF, size: 14.0, weight: None }
+        TextInherit { color: 0xFFFFFFFF, size: 14.0, weight: None }
     }
 }
 
 /// 自身 props 覆盖继承值，得到向子节点传递的继承样式。
 fn inherit_from(n: &SceneNode, inh: TextInherit) -> TextInherit {
     TextInherit {
-        color: n.prop("color").map(parse_hex_color).unwrap_or(inh.color),
+        color: n
+            .prop("color")
+            .and_then(|c| crate::canvas::color_rgba(c))
+            .unwrap_or(inh.color),
         size: n.px("font-size").unwrap_or(inh.size),
         weight: n.weight_prop().or(inh.weight),
     }
@@ -132,7 +136,7 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         let my = inherit_from(n, inh);
         let mut el = div()
             .text_size(px(my.size))
-            .text_color(rgb(my.color));
+            .text_color(rgba(my.color));
         if let Some(w) = my.weight {
             el = el.font_weight(FontWeight(w));
         }
@@ -143,6 +147,29 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     }
 
     let my = inherit_from(n, inh);
+    // canvas 矢量节点（图标/画布/spinner）：Host 把 SVG 解析成 JSON 指令放进
+    // Props["canvas-ops"]，这里在 GPUI paint 阶段逐条绘制（坐标相对节点左上
+    // 角）。尺寸取 width/height 属性；canvas 节点无子节点。
+    if n.kind.eq_ignore_ascii_case("canvas") {
+        let ops_json = n.prop("canvas-ops").unwrap_or("").to_string();
+        let (cw, ch) = (
+            n.px("width").unwrap_or(24.0),
+            n.px("height").unwrap_or(24.0),
+        );
+        if ops_json.is_empty() {
+            return div().into_any_element();
+        }
+        return gpui_canvas(
+            |_bounds, _window, _cx| (),
+            move |bounds, _prep, window, _cx| {
+                let ops = crate::canvas::decode(&ops_json);
+                crate::canvas::paint_ops(window, bounds.origin, &ops);
+            },
+        )
+        .w(px(cw))
+        .h(px(ch))
+        .into_any_element();
+    }
     let mut el = div().flex().flex_direction(flex_direction(n));
     if let Some(w) = n.px("width") {
         el = el.w(px(w));
@@ -151,10 +178,24 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         el = el.h(px(h));
     }
     if let Some(bg) = n.prop("bg").or(n.prop("background-color")) {
-        el = el.bg(rgb(parse_hex_color(bg)));
+        // 材质色常为 rgba()/半透明 hex，走 color_rgba（与 rust 后端
+        // parse_color_rgba 同语义）；解析失败保持不着色而非灰兜底。
+        if let Some(c) = crate::canvas::color_rgba(bg) {
+            el = el.bg(rgba(c));
+        }
     }
     if let Some(r) = n.px("border-radius") {
         el = el.rounded(px(r));
+    }
+    // CSS border：border=颜色（rgba/hex/命名），border-width=宽度（默认四边
+    // 一致；Radio 外圈、卡片 hairline、Tooltip 边框都走这条）。颜色解析失败
+    // 不画边（与 rust 后端容错一致）。
+    if let Some(bc) = n.prop("border").or(n.prop("border-color")) {
+        if let Some(c) = crate::canvas::color_rgba(bc) {
+            el = el.border_color(rgba(c));
+            let bw = n.px("border-width").unwrap_or(1.0);
+            el = el.border(px(bw));
+        }
     }
     if let Some(p) = n.px("padding") {
         el = el.p(px(p));
@@ -237,7 +278,7 @@ impl SceneNode {
 
 /// 启动 GPUI 应用线程（每个进程一次；多窗口为 M2 任务）。
 /// 阻塞直到应用退出（在专用线程上调用）。
-pub fn run_app(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver<FrameMsg>) {
+pub fn run_app(title: String, size: Size<f32>, rx: mpsc::UnboundedReceiver<FrameMsg>) {
     // GPUI 初始化失败（无显示器/X server 不可达）在 crate 内部 panic——
     // 跨 FFI 的 unwind 会 abort 整个宿主进程。这里 catch 住转成清晰错误信息，
     // 让 Host 侧收到的是「窗口创建失败」而非进程崩溃。
