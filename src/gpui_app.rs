@@ -174,14 +174,21 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         Some("space-between") => el = el.justify_between(),
         _ => {}
     }
-    // click 事件：节点声明了 onclick/ontap → 挂 stateful id + on_click，
-    // 命中测试交给 GPUI（这正是相对自研 hit 的简化点）。注意 .id() 会把
-    // Div 变成 Stateful<Div>（类型变化），所以放在 children 之后收尾。
+    // click 事件：节点声明了任意交互事件（onClick/onTap/onInput…）→ 挂 stateful
+    // id + on_click，命中测试交给 GPUI（这正是相对自研 hit 的简化点）。事件名
+    // 回传节点声明的第一个事件（Input 是 onInput，Button 是 onClick），host 翻译
+    // 层按名字派发对应 handler。注意 .id() 会把 Div 变成 Stateful<Div>（类型
+    // 变化），所以放在 children 之后收尾。
     for c in flat_children(n) {
         el = el.child(render_node(c, my, cx));
     }
-    if n.events.iter().any(|e| e == "click" || e == "tap") {
+    if !n.events.is_empty() {
         let nid = n.nid;
+        let ev_name = n
+            .events
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "onClick".to_string());
         return el
             .id(ElementId::Name(SharedString::from(format!("n{}", nid))))
             .on_click(cx.listener(move |_this, ev: &ClickEvent, _window, _cx| {
@@ -192,7 +199,7 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
                     }
                     _ => (0.0, 0.0),
                 };
-                crate::events::fire_event("click", &nid.to_string(), "onclick", x, y);
+                crate::events::fire_event("click", &nid.to_string(), &ev_name, x, y);
             }))
             .into_any_element();
     }
