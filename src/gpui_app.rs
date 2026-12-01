@@ -159,6 +159,21 @@ impl SceneNode {
 /// 启动 GPUI 应用线程（每个进程一次；多窗口为 M2 任务）。
 /// 阻塞直到应用退出（在专用线程上调用）。
 pub fn run_app(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver<FrameMsg>) {
+    // GPUI 初始化失败（无显示器/X server 不可达）在 crate 内部 panic——
+    // 跨 FFI 的 unwind 会 abort 整个宿主进程。这里 catch 住转成清晰错误信息，
+    // 让 Host 侧收到的是「窗口创建失败」而非进程崩溃。
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        run_app_inner(title, size, rx)
+    }));
+    if result.is_err() {
+        eprintln!(
+            "[gox-backend-gpui] GPUI 初始化失败：需要显示器/桌面会话（X11/Wayland）。\n\
+             离屏/CI 环境请使用 wgpu 后端的 offscreen 探针，或 xvfb-run 提供虚拟显示。"
+        );
+    }
+}
+
+fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver<FrameMsg>) {
     gpui_ce_platform::application().run(move |cx: &mut App| {
         let mirror = cx.new(|_| Mirror::default());
         let bounds = Bounds::centered(None, Size::new(px(size.width), px(size.height)), cx);
