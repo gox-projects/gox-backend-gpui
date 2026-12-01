@@ -54,7 +54,12 @@ gox-backend/rust 一致：kind / node_id / event / text / x / y / mods）。
 - 渲染子集：div 布局（flex 方向/背景/圆角/内边距/gap/对齐）+ 文本
   （字号/颜色/字重）+ click 事件。图片、滚动、输入框、渐变、阴影、
   overflow、sticky 等待补。
-- 单窗口。多窗口、resize 回传、hover/key 事件是 M2 任务。
+- **窗口事件（M2）**：resize（kind=resize/event=onResize，width/height 承载
+  新视口）、pointer_move、key（key 名 winit Debug 风格 + mods
+  ctrl+shift+alt+super，phase down/repeat）——事件 JSON 协议与
+  gox-backend/rust 完全一致，Go 翻译层零改动。hover 伪状态由 GPUI 内部
+  处理，不回传。
+- 单窗口。多窗口是后续任务。
 
 ## 构建
 

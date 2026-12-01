@@ -1,10 +1,15 @@
-//! GPUI 事件回传：GPUI 节点事件 → C ABI 回调（对齐 gox-backend/rust 的
+//! GPUI 事件回传：GPUI 节点/窗口事件 → C ABI 回调（对齐 gox-backend/rust 的
 //! InputEvent JSON 协议，Go Host 侧零改动）。
+//!
+//! 协议字段（与 protocol::InputEvent 对齐）：kind / node_id / event / text /
+//! x / y / mods / width / height。resize 用 width/height 承载新视口；
+//! key 的名字走 text（winit Debug 风格），phase（down/repeat）走 event。
 
 use std::ffi::CString;
 use std::sync::Mutex;
 
-pub type EventCallback = extern "C" fn(ctx: *mut std::os::raw::c_void, json: *const std::os::raw::c_char);
+pub type EventCallback =
+    extern "C" fn(ctx: *mut std::os::raw::c_void, json: *const std::os::raw::c_char);
 
 /// 事件回调槽：window_create 时写入（ctx 存 usize 使其满足 Send）。
 static EVENT_SINK: Mutex<Option<(EventCallback, usize)>> = Mutex::new(None);
@@ -13,19 +18,30 @@ pub fn set_event_sink(cb: EventCallback, ctx: *mut std::os::raw::c_void) {
     *EVENT_SINK.lock().unwrap() = Some((cb, ctx as usize));
 }
 
-/// 回传事件 JSON（协议字段与 rust 后端 InputEvent::to_json 一致：
-/// kind / node_id / event / text / x / y / mods）。
-pub fn fire_event(kind: &str, node_id: &str, event: &str, x: f32, y: f32) {
+/// 回传事件 JSON（全量变体：resize 等需要 width/height 的事件走这里）。
+pub fn fire_event_full(
+    kind: &str,
+    node_id: &str,
+    event: &str,
+    text: &str,
+    x: f32,
+    y: f32,
+    mods: &str,
+    width: f32,
+    height: f32,
+) {
     let sink = EVENT_SINK.lock().unwrap().clone();
     let Some((cb, ctx)) = sink else { return };
     let obj = serde_json::json!({
         "kind": kind,
         "node_id": node_id,
         "event": event,
-        "text": "",
+        "text": text,
         "x": x,
         "y": y,
-        "mods": "",
+        "mods": mods,
+        "width": width,
+        "height": height,
     });
     let c = match CString::new(obj.to_string()) {
         Ok(c) => c,
@@ -34,28 +50,147 @@ pub fn fire_event(kind: &str, node_id: &str, event: &str, x: f32, y: f32) {
     cb(ctx as *mut _, c.as_ptr());
 }
 
+/// 无 text/mods/尺寸事件的便捷入口（click 等；保持 v1 签名不变）。
+pub fn fire_event(kind: &str, node_id: &str, event: &str, x: f32, y: f32) {
+    fire_event_full(kind, node_id, event, "", x, y, "", 0.0, 0.0);
+}
+
+/// GPUI Keystroke.key → winit Debug 风格名（对齐 rust 后端 key_name 口径，
+/// Go 翻译层按这些名字消费方向键/导航键；字符键原样透传）。
+pub fn key_name(gpui_key: &str) -> String {
+    match gpui_key {
+        "left" => "ArrowLeft",
+        "right" => "ArrowRight",
+        "up" => "ArrowUp",
+        "down" => "ArrowDown",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        "enter" => "Enter",
+        "escape" => "Escape",
+        "backspace" => "Backspace",
+        "tab" => "Tab",
+        "delete" => "Delete",
+        "space" => "Space",
+        other => other,
+    }
+    .to_string()
+}
+
+/// GPUI Modifiers → 固定顺序串 "ctrl+shift+alt+super"（翻译层按 contains 判断）。
+pub fn mods_str(m: gpui::Modifiers) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(4);
+    if m.control {
+        parts.push("ctrl");
+    }
+    if m.shift {
+        parts.push("shift");
+    }
+    if m.alt {
+        parts.push("alt");
+    }
+    if m.platform {
+        parts.push("super");
+    }
+    parts.join("+")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// 进程内捕获槽（env var 会被并行测试互相污染，测试间共享进程环境）。
+    static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
     extern "C" fn test_cb(_ctx: *mut std::os::raw::c_void, json: *const std::os::raw::c_char) {
-        unsafe {
-            let s = std::ffi::CStr::from_ptr(json).to_string_lossy().to_string();
-            std::env::set_var("GPUI_TEST_LAST_EVENT", s);
-        }
+        let s = unsafe { std::ffi::CStr::from_ptr(json) }
+            .to_string_lossy()
+            .to_string();
+        *LAST.lock().unwrap() = s;
+    }
+
+    fn last_event() -> serde_json::Value {
+        serde_json::from_str(&LAST.lock().unwrap().clone()).unwrap()
+    }
+
+    // 并行测试各用独立捕获槽 + 全局 sink 互斥（EVENT_SINK 是单槽全局）。
+    static SINK_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static LAST_CLICK: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    static LAST_RESIZE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    extern "C" fn click_cb(_ctx: *mut std::os::raw::c_void, json: *const std::os::raw::c_char) {
+        let s = unsafe { std::ffi::CStr::from_ptr(json) }
+            .to_string_lossy()
+            .to_string();
+        *LAST_CLICK.lock().unwrap() = s;
+    }
+
+    extern "C" fn resize_cb(_ctx: *mut std::os::raw::c_void, json: *const std::os::raw::c_char) {
+        let s = unsafe { std::ffi::CStr::from_ptr(json) }
+            .to_string_lossy()
+            .to_string();
+        *LAST_RESIZE.lock().unwrap() = s;
     }
 
     #[test]
     fn fire_event_json_protocol_fields() {
-        set_event_sink(test_cb, std::ptr::null_mut());
+        let _g = SINK_GUARD.lock().unwrap();
+        set_event_sink(click_cb, std::ptr::null_mut());
         fire_event("click", "42", "onclick", 12.5, 8.0);
         let v: serde_json::Value =
-            serde_json::from_str(&std::env::var("GPUI_TEST_LAST_EVENT").unwrap()).unwrap();
+            serde_json::from_str(&LAST_CLICK.lock().unwrap().clone()).unwrap();
         assert_eq!(v["kind"], "click");
         assert_eq!(v["node_id"], "42");
         assert_eq!(v["event"], "onclick");
         assert_eq!(v["x"], 12.5);
         assert_eq!(v["y"], 8.0);
         assert_eq!(v["mods"], "");
+    }
+
+    #[test]
+    fn key_name_maps_navigation_keys() {
+        assert_eq!(key_name("left"), "ArrowLeft");
+        assert_eq!(key_name("up"), "ArrowUp");
+        assert_eq!(key_name("home"), "Home");
+        assert_eq!(key_name("enter"), "Enter");
+        assert_eq!(key_name("backspace"), "Backspace");
+        assert_eq!(key_name("pageup"), "PageUp");
+        // 字符键原样透传。
+        assert_eq!(key_name("s"), "s");
+        assert_eq!(key_name("A"), "A");
+    }
+
+    #[test]
+    fn mods_str_fixed_order() {
+        let m = gpui::Modifiers {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(mods_str(m), "ctrl+shift");
+        let none = gpui::Modifiers::default();
+        assert_eq!(mods_str(none), "");
+        let all = gpui::Modifiers {
+            control: true,
+            shift: true,
+            alt: true,
+            platform: true,
+            function: false,
+        };
+        assert_eq!(mods_str(all), "ctrl+shift+alt+super");
+    }
+
+    #[test]
+    fn full_event_carries_width_height() {
+        let _g = SINK_GUARD.lock().unwrap();
+        set_event_sink(resize_cb, std::ptr::null_mut());
+        fire_event_full("resize", "", "onResize", "", 0.0, 0.0, "", 1024.0, 768.0);
+        let v: serde_json::Value =
+            serde_json::from_str(&LAST_RESIZE.lock().unwrap().clone()).unwrap();
+        assert_eq!(v["kind"], "resize");
+        assert_eq!(v["event"], "onResize");
+        assert_eq!(v["width"], 1024.0);
+        assert_eq!(v["height"], 768.0);
     }
 }

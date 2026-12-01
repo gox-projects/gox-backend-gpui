@@ -26,10 +26,38 @@ pub enum FrameMsg {
 /// 根视图：只持镜像 Entity。GPUI 在每帧回调 render，读取镜像树映射成元素。
 pub struct FrameView {
     mirror: Entity<Mirror>,
+    /// resize 订阅保活（observe_window_bounds 返回的 Subscription 被丢弃即停）。
+    _resize_sub: Option<gpui::Subscription>,
 }
 
 impl Render for FrameView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 窗口级 pointer_move / key 监听：paint 期注册（GPUI 每帧清空重注册），
+        // 事件 JSON 协议与 rust 后端一致（Go Host 翻译层零改动）。
+        window.on_mouse_event(|ev: &gpui::MouseMoveEvent, _phase, _window, _app| {
+            crate::events::fire_event(
+                "pointer_move",
+                "",
+                "",
+                f32::from(ev.position.x),
+                f32::from(ev.position.y),
+            );
+        });
+        window.on_key_event(|ev: &gpui::KeyDownEvent, _phase, _window, _app| {
+            let k = &ev.keystroke;
+            crate::events::fire_event_full(
+                "key",
+                "",
+                if ev.is_held { "repeat" } else { "down" },
+                &crate::events::key_name(&k.key),
+                0.0,
+                0.0,
+                &crate::events::mods_str(k.modifiers),
+                0.0,
+                0.0,
+            );
+        });
+
         let tree = self.mirror.read(cx).root.clone();
         match tree {
             Some(root) => render_node(&root, cx),
@@ -144,7 +172,32 @@ pub fn run_app(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver<F
                     }),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|_| FrameView { mirror: mirror.clone() }),
+                |window, cx| {
+                    let view = cx.new(|_| FrameView {
+                        mirror: mirror.clone(),
+                        _resize_sub: None,
+                    });
+                    // resize → kind=resize / event=onResize（width/height 承载
+                    // 新视口逻辑尺寸，node_id 为空，与 rust 后端 resize 事件同构）。
+                    view.update(cx, |this, cx| {
+                        let sub = cx.observe_window_bounds(window, |_this, window, _cx| {
+                            let size = window.viewport_size();
+                            crate::events::fire_event_full(
+                                "resize",
+                                "",
+                                "onResize",
+                                "",
+                                0.0,
+                                0.0,
+                                "",
+                                f32::from(size.width),
+                                f32::from(size.height),
+                            );
+                        });
+                        this._resize_sub = Some(sub);
+                    });
+                    view
+                },
             )
             .expect("open window");
 
