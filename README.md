@@ -1,0 +1,63 @@
+# gox-backend-gpui
+
+用 [GPUI](https://gpui-ce.github.io/)（Zed 编辑器的 GPU 加速 UI 框架，社区版
+GPUI-CE）实现的三种 GoX GPU 后端之一，与 gox-backend（wgpu）、skia 并列。
+
+## 为什么增量模式很适合 GPUI
+
+GoX 的后端协议：Go Host 维护权威场景树，向宿主进程投递 **GRX 二进制帧**
+（全量 GRX1/GRX3，增量 delta），后端持有**镜像树**做 patch。这与 GPUI 的
+保留模式天然对齐：
+
+| GoX 侧 | GPUI 侧 |
+|---|---|
+| Host 场景树（权威） | Mirror Entity（镜像） |
+| GRX delta 帧 patch 镜像树 | `apply_frame` 更新 Entity |
+| 触发重绘 | `cx.notify()` |
+| 逐帧全量重建布局/文本（wgpu 后端） | GPUI 自己 diff 元素树，只重算脏部分 |
+| 自研 taffy 布局 + glyphon 文本 + gx_gpu 批渲染 | GPUI 内置 Taffy 布局 + cosmic-text 整形 + GPU 批渲染 |
+| 自研 hit 测试 | `div().id(nid).on_click(...)`，命中交给 GPUI |
+
+Go Host 侧**协议零改动**（C ABI + GRX 帧 + InputEvent JSON 回传）。
+
+## 集成模型
+
+GPUI 拥有事件循环（`Application::run`），不能像 wgpu 后端那样被动等 Host
+驱动。因此：
+
+```
+Go Host ── gxgpui_window_draw(bytes) ──▶ futures channel
+   ──▶ GPUI App 内 spawn 的 async 任务消费
+   ──▶ Mirror Entity patch（apply_frame）
+   ──▶ cx.notify() ──▶ GPUI diff 元素树并重绘脏部分
+```
+
+事件反向：GPUI 元素 `on_click` → C 回调（InputEvent JSON，字段与
+gox-backend/rust 一致：kind / node_id / event / text / x / y / mods）。
+
+## C ABI（`gxgpui_*`，与 gox-backend/rust 的 `gx_window_*` 平行）
+
+| 函数 | 说明 |
+|---|---|
+| `gxgpui_available()` | 1/0（真实窗口需要显示器；离屏暂不支持） |
+| `gxgpui_window_create(title, w, h, cb, ctx)` | 创建窗口并启动 GPUI 应用线程 |
+| `gxgpui_window_draw(handle, buf, len)` | 投递一帧（拷贝进 channel） |
+| `gxgpui_window_close(handle)` | 投递 Shutdown 并释放句柄 |
+
+## v1 边界（诚实声明）
+
+- **只支持全量帧**：delta 帧解析失败会记录错误（Host 侧协议对"无基线失败"
+  有全量重发兜底）。delta patch 从 gox-backend/rust 移植是 M2 任务。
+- 渲染子集：div 布局（flex 方向/背景/圆角/内边距/gap/对齐）+ 文本
+  （字号/颜色/字重）+ click 事件。图片、滚动、输入框、渐变、阴影、
+  overflow、sticky 等待补。
+- 单窗口。多窗口、resize 回传、hover/key 事件是 M2 任务。
+
+## 构建
+
+```bash
+cargo test        # 纯逻辑单测（GRX 解析/镜像树/事件 JSON 协议）
+cargo build       # cdylib（target/release/libgox_backend_gpui.so）
+```
+
+Linux 平台特性：`x11` + `wayland` + `font-kit`（见 Cargo.toml）。

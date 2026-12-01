@@ -1,0 +1,21 @@
+[package]
+name = "gox-backend-gpui"
+version = "0.1.0"
+edition = "2021"
+description = "GoX GPUI backend: incremental GRX frames rendered by Zed's GPUI (community edition)"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# GPUI-CE 生态（crates.io 上 `gpui` 0.2.x 是另一条 fork 线，勿混用）。
+# gpui-ce 的 lib 名即 gpui，代码里 use gpui::* 直接可用。
+gpui-ce = { version = "0.3.0" }
+gpui_ce_platform = { version = "0.3.0", features = ["font-kit", "x11", "wayland"] }
+serde_json = "1"
+futures = "0.3"
+
+[profile.dev.package."*"]
+# GPUI 依赖树庞大，依赖整体 O0 编译过慢：依赖用 O2、本地代码保持快速迭代。
+opt-level = 2
