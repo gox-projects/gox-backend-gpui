@@ -68,4 +68,29 @@ cargo test        # 纯逻辑单测（GRX 解析/镜像树/事件 JSON 协议）
 cargo build       # cdylib（target/release/libgox_backend_gpui.so）
 ```
 
+## Go 侧接入（同仓 `go/` 模块）
+
+Go 封装（FFI + `gxapp.Backend` 完整实现）在本仓 `go/` 目录，独立 Go module
+`github.com/robertpanvip/gox-backend-gpui`——与 gox-backend 的
+`rust/go`（`github.com/robertpanvip/gox-backend-rust`）完全对称。**示例仓库
+不需要自带任何 FFI 代码，直接 use 本后端即可**：
+
+```go
+import gpb "github.com/robertpanvip/gox-backend-gpui"
+
+app := gxapp.Use(gpb.NewBackend())
+app.Render(func() any { return ui.App() }, gxapp.WindowConfig{...})
+app.Run()
+```
+
+go.mod 里 replace 到本仓 `go/` 目录即可（见 gox-sample-gpui）。构建顺序：
+
+```bash
+scripts/build-cdylib.sh                          # 先构建 Rust cdylib
+cd go && LD_LIBRARY_PATH=../target/release go test ./...   # go/ 模块单测（Present 契约等，cgo 链接 cdylib）
+```
+
+运行宿主程序时：`LD_LIBRARY_PATH=<本仓>/target/release ./your-app`。
+
+
 Linux 平台特性：`x11` + `wayland` + `font-kit`（见 Cargo.toml）。

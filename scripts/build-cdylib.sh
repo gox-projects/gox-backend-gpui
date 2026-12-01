@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# 构建本仓的 GPUI 渲染后端 cdylib（Rust 侧）。
+#
+# 产物：target/release/libgox_backend_gpui.so
+# Go 侧封装在同仓 go/（module github.com/robertpanvip/gox-backend-gpui），
+# cgo 直接链接本产物；运行宿主程序时用 LD_LIBRARY_PATH 指向 target/release。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+echo "== cargo build --release (gpui-ce 全栈，首次约 5-8 分钟) =="
+cargo build --release
+echo ""
+echo "产物: $(pwd)/target/release/libgox_backend_gpui.so"
