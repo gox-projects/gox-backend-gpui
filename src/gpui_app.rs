@@ -12,10 +12,10 @@ use crate::mirror::SceneNode;
 use crate::binprotocol::NodeType;
 use futures::{channel::mpsc, StreamExt};
 use gpui::{
-    canvas as gpui_canvas, div, px, rgb, rgba, AnyElement, App, AppContext, AsyncApp,
-    Bounds, ClickEvent, Context, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
-    Overflow, ParentElement, Render, SharedString, Size, StatefulInteractiveElement,
-    Styled, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    anchored, canvas as gpui_canvas, deferred, div, point, px, rgb, rgba, AnyElement, App,
+    AppContext, AsyncApp, Bounds, ClickEvent, Context, ElementId, Entity, FontWeight,
+    InteractiveElement, IntoElement, Overflow, ParentElement, Render, SharedString, Size,
+    StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
 /// 应用线程消息。
@@ -296,11 +296,25 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     // CSS position: absolute（checkbox 勾、Switch 滑块等）：脱离 flex 流，
     // 相对最近 positioned 祖先偏移。taffy 的 Relative 是默认值且即 positioned，
     // 方框上的 position:relative 无需显式写。
+    let is_scrim = n
+        .prop("gx-role")
+        .map(|s| s.trim().eq_ignore_ascii_case("scrim"))
+        .unwrap_or(false);
     if n.prop("position")
         .map(|s| s.trim().eq_ignore_ascii_case("absolute"))
         .unwrap_or(false)
+        || is_scrim
     {
+        // scrim 遮罩脱离流、铺满视口（对齐 rust emit 的全屏覆盖）。
         el.style().position = Some(gpui::Position::Absolute);
+    }
+    if is_scrim {
+        let zero = gpui::Length::Definite(px(0.0).into());
+        let st = el.style();
+        st.inset.top = Some(zero);
+        st.inset.bottom = Some(zero);
+        st.inset.left = Some(zero);
+        st.inset.right = Some(zero);
     }
     // inset：top/right/bottom/left（可为负，如勾标记 top:-2）。
     for (k, v) in [
@@ -360,7 +374,7 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     // 层按名字派发对应 handler。overflow:scroll 也需 id 才能跨帧保留滚动偏移。
     // 注意 .id() 会把 Div 变成 Stateful<Div>（类型变化），所以放在 children 之后收尾。
     let has_events = !n.events.is_empty();
-    if has_events || overflow_scroll {
+    let mut out: AnyElement = if has_events || overflow_scroll {
         let nid = n.nid;
         let ev_name = n
             .events
@@ -369,22 +383,43 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
             .unwrap_or_else(|| "onClick".to_string());
         let el = el.id(ElementId::Name(SharedString::from(format!("n{}", nid))));
         if has_events {
-            return el
-                .on_click(cx.listener(move |_this, ev: &ClickEvent, _window, _cx| {
-                    // gpui-ce 0.3：ClickEvent 是枚举（Mouse/Keyboard/Touch）。
-                    let (x, y) = match ev {
-                        ClickEvent::Mouse(m) => {
-                            (f32::from(m.up.position.x), f32::from(m.up.position.y))
-                        }
-                        _ => (0.0, 0.0),
-                    };
-                    crate::events::fire_event("click", &nid.to_string(), &ev_name, x, y);
-                }))
-                .into_any_element();
+            el.on_click(cx.listener(move |_this, ev: &ClickEvent, _window, _cx| {
+                // gpui-ce 0.3：ClickEvent 是枚举（Mouse/Keyboard/Touch）。
+                let (x, y) = match ev {
+                    ClickEvent::Mouse(m) => {
+                        (f32::from(m.up.position.x), f32::from(m.up.position.y))
+                    }
+                    _ => (0.0, 0.0),
+                };
+                crate::events::fire_event("click", &nid.to_string(), &ev_name, x, y);
+            }))
+            .into_any_element()
+        } else {
+            el.into_any_element()
         }
-        return el.into_any_element();
+    } else {
+        el.into_any_element()
+    };
+
+    // 浮层定位（gx-role=popover）：用 GPUI 原生 deferred + anchored 把菜单浮在
+    // 上层并按 placement 贴锚点，自带窗口避让（SwitchAnchor），对齐 rust
+    // paint.rs place_overlay 的 side/align 语义。popover 在 flex 流里排在
+    // trigger 之后，其布局原点即"trigger 下方"，anchored 以此为锚点：
+    // bottom-start(TopLeft) 原位贴锚、top-*(Bottom*) 翻到锚点上方。
+    // scrim 遮罩已在属性阶段设为 absolute+inset0 铺满，这里用 deferred 提升
+    // 到普通内容之上、popover 之下（priority 0）。
+    if n.prop("gx-role").map(|s| s.eq_ignore_ascii_case("popover")).unwrap_or(false) {
+        let (side, align, offset) = parse_placement(n);
+        let anchor = placement_anchor(side, align);
+        // anchored 以 popover 自身布局原点为锚点；该原点已在 trigger 下方，
+        // 故 offset 只做微调（bottom 向下、top 向上各 offset px）。
+        let off = if side == "top" { -offset } else { offset };
+        out = deferred(anchored().anchor(anchor).offset(point(px(0.0), px(off))).child(out))
+            .into_any_element();
+    } else if is_scrim {
+        out = deferred(out).into_any_element();
     }
-    el.into_any_element()
+    out
 }
 
 fn flex_direction(n: &SceneNode) -> gpui::FlexDirection {
@@ -416,6 +451,40 @@ fn z_index_of(n: &SceneNode) -> i32 {
     n.prop("z-index")
         .and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok())
         .unwrap_or(0.0) as i32
+}
+
+/// 解析浮层定位协议 gx-placement / gx-offset（与 rust paint.rs parse_placement
+/// 同语义）：side ∈ {bottom,top}，align ∈ {start,center,end}，offset 默认 6px。
+/// 非法/缺省回退 (bottom, start, 6.0)。
+fn parse_placement(n: &SceneNode) -> (&'static str, &'static str, f32) {
+    let raw = n.prop("gx-placement").unwrap_or("").trim().to_ascii_lowercase();
+    let parts: Vec<&str> = raw.split('-').collect();
+    let side = match parts.first().copied() {
+        Some("top") => "top",
+        _ => "bottom",
+    };
+    let align = match parts.get(1).copied() {
+        Some("center") => "center",
+        Some("end") => "end",
+        _ => "start",
+    };
+    let offset = n.px("gx-offset").unwrap_or(6.0);
+    (side, align, offset)
+}
+
+/// placement → GPUI anchored 的锚角：side 决定浮层贴锚点的上/下边，
+/// align 决定左/中/右。bottom-start → 左上角贴锚点（浮层在锚点下方），
+/// top-end → 右下角贴锚点（浮层在锚点上方、右对齐）。与 rust place_overlay
+/// 的 side/align 语义对齐；GPUI anchored 自带窗口避让（SwitchAnchor）。
+fn placement_anchor(side: &str, align: &str) -> gpui::Anchor {
+    match (side, align) {
+        ("top", "start") => gpui::Anchor::BottomLeft,
+        ("top", "center") => gpui::Anchor::BottomCenter,
+        ("top", "end") => gpui::Anchor::BottomRight,
+        ("bottom", "center") => gpui::Anchor::TopCenter,
+        ("bottom", "end") => gpui::Anchor::TopRight,
+        _ => gpui::Anchor::TopLeft,
+    }
 }
 
 impl SceneNode {
@@ -590,5 +659,40 @@ mod tests {
         nodes.sort_by_key(|c| z_index_of(c));
         let zs: Vec<i32> = nodes.iter().map(|c| z_index_of(c)).collect();
         assert_eq!(zs, vec![-1, 0, 1, 1]);
+    }
+
+    #[test]
+    fn placement_maps_side_align_and_offset() {
+        // 默认 bottom-start，offset 6。
+        assert_eq!(parse_placement(&node(&[])), ("bottom", "start", 6.0));
+        assert_eq!(
+            parse_placement(&node(&[("gx-placement", "bottom-end"), ("gx-offset", "10")])),
+            ("bottom", "end", 10.0)
+        );
+        assert_eq!(
+            parse_placement(&node(&[("gx-placement", "top-start"), ("gx-offset", "2px")])),
+            ("top", "start", 2.0)
+        );
+        // 大小写/空白容错；center；非法 side 回退 bottom。
+        assert_eq!(
+            parse_placement(&node(&[("gx-placement", "  TOP-CENTER ")])),
+            ("top", "center", 6.0)
+        );
+        assert_eq!(
+            parse_placement(&node(&[("gx-placement", "left-start")])),
+            ("bottom", "start", 6.0)
+        );
+    }
+
+    #[test]
+    fn placement_to_anchor_corners() {
+        // bottom-start → 浮层左上角贴锚点；top-end → 右下角贴锚点（与 rust
+        // place_overlay 的 side/align 语义一致）。GPUI anchored 自动窗口避让。
+        assert!(matches!(placement_anchor("bottom", "start"), gpui::Anchor::TopLeft));
+        assert!(matches!(placement_anchor("bottom", "end"), gpui::Anchor::TopRight));
+        assert!(matches!(placement_anchor("bottom", "center"), gpui::Anchor::TopCenter));
+        assert!(matches!(placement_anchor("top", "start"), gpui::Anchor::BottomLeft));
+        assert!(matches!(placement_anchor("top", "end"), gpui::Anchor::BottomRight));
+        assert!(matches!(placement_anchor("top", "center"), gpui::Anchor::BottomCenter));
     }
 }
