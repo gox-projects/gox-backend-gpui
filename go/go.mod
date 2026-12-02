@@ -1,4 +1,4 @@
-module github.com/robertpanvip/gox-backend-gpui
+module github.com/gox-projects/gox-backend-gpui/go
 
 go 1.27.2
 

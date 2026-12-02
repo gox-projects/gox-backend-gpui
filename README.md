@@ -71,12 +71,12 @@ cargo build       # cdylib（target/release/libgox_backend_gpui.so）
 ## Go 侧接入（同仓 `go/` 模块）
 
 Go 封装（FFI + `gxapp.Backend` 完整实现）在本仓 `go/` 目录，独立 Go module
-`github.com/robertpanvip/gox-backend-gpui`——与 gox-backend 的
-`rust/go`（`github.com/robertpanvip/gox-backend-rust`）完全对称。**示例仓库
+`github.com/gox-projects/gox-backend-gpui/go`——与 gox-backend 的
+`rust/go`（`github.com/gox-projects/gox-backend/rust/go`）完全对称。**示例仓库
 不需要自带任何 FFI 代码，直接 use 本后端即可**：
 
 ```go
-import gpb "github.com/robertpanvip/gox-backend-gpui"
+import gpb "github.com/gox-projects/gox-backend-gpui/go"
 
 app := gxapp.Use(gpb.NewBackend())
 app.Render(func() any { return ui.App() }, gxapp.WindowConfig{...})
