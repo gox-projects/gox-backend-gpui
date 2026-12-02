@@ -13,9 +13,10 @@ use crate::binprotocol::NodeType;
 use futures::{channel::mpsc, StreamExt};
 use gpui::{
     anchored, canvas as gpui_canvas, deferred, div, point, px, rgba, AnyElement, App,
-    AppContext, AsyncApp, Bounds, ClickEvent, Context, ElementId, Entity, FontWeight,
-    InteractiveElement, IntoElement, Overflow, ParentElement, Render, SharedString, Size,
-    StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    AppContext, AsyncApp, Bounds, ClickEvent, Context, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    Overflow, ParentElement, Pixels, Point, Render, SharedString, Size, StatefulInteractiveElement,
+    Styled, TitlebarOptions, UTF16Selection, Window, WindowBounds, WindowOptions,
 };
 
 /// 应用线程消息。
@@ -29,6 +30,12 @@ pub struct FrameView {
     mirror: Entity<Mirror>,
     /// resize 订阅保活（observe_window_bounds 返回的 Subscription 被丢弃即停）。
     _resize_sub: Option<gpui::Subscription>,
+    /// IME 文本输入焦点：根 div track_focus，让平台把 IME commit/preedit 送到
+    /// EntityInputHandler（GX 的输入框是自绘的，不占 GPUI 原生焦点，故全局一个
+    /// 焦点句柄即可；真正聚焦哪个输入框由 Go 侧 focusToken 决定）。
+    focus_handle: FocusHandle,
+    /// 最近一次 IME 文本，供平台 IME 通过 text_for_range 回读上下文。
+    ime_text: String,
 }
 
 impl Render for FrameView {
@@ -63,9 +70,13 @@ impl Render for FrameView {
         // 窗口级键盘监听：不能在 render() 里调 window.on_key_event——该 API 只能在
         // dispatch 节点打开的 paint 上下文调用（DispatchTree::active_node unwrap
         // panic）。挂到根元素 capture 相：覆盖全窗口、不依赖焦点、单相单次回调。
+        // IME 文本（中文等）不走 key 事件，走下方 InputHandler → ime_commit。
+        let view = cx.entity();
+        let focus_handle = self.focus_handle.clone();
         div()
             .size_full()
             .bg(rgba(root_bg))
+            .track_focus(&self.focus_handle)
             .capture_key_down(|ev: &gpui::KeyDownEvent, _window, _app| {
                 let k = &ev.keystroke;
                 crate::events::fire_event_full(
@@ -81,7 +92,130 @@ impl Render for FrameView {
                 );
             })
             .child(scene)
+            // IME 文本输入：paint 期注册 InputHandler，平台把 commit/preedit 送到
+            // EntityInputHandler，再经 C ABI 回传 Go 侧（ime_commit/ime_preedit）。
+            // 必须 absolute 脱离 flex 流，否则全屏 canvas 会把 scene 挤出视口（黑屏）。
+            .child({
+                let mut ime_layer = gpui_canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        window.handle_input(
+                            &focus_handle,
+                            ElementInputHandler::new(bounds, view.clone()),
+                            cx,
+                        );
+                    },
+                );
+                ime_layer.style().position = Some(gpui::Position::Absolute);
+                let zero = gpui::Length::Definite(px(0.0).into());
+                {
+                    let s = ime_layer.style();
+                    s.inset.top = Some(zero.clone());
+                    s.inset.right = Some(zero.clone());
+                    s.inset.bottom = Some(zero.clone());
+                    s.inset.left = Some(zero);
+                }
+                ime_layer
+            })
             .into_any_element()
+    }
+}
+
+/// 平台 IME 文本输入 → Go 侧事件：GX 的输入框是自绘节点，不占 GPUI 原生焦点，
+/// 根 view 常驻聚焦并把 commit/preedit 经 C ABI 回传；Go 侧 ime_commit 分支按
+/// focusToken 决定写入哪个输入框（与 rust/web 后端同协议）。
+impl EntityInputHandler for FrameView {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        // 镜像最近一次 IME 文本供平台回读；GX 完整文档在 Go 侧，这里只提供
+        // 组合窗口内的片段，避免 IME 读回越界。
+        *adjusted_range = Some(range.clone());
+        let s: String = self
+            .ime_text
+            .chars()
+            .skip(range.start)
+            .take(range.end.saturating_sub(range.start))
+            .collect();
+        Some(s)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = gpui::utf8_to_utf16_offset(&self.ime_text, self.ime_text.len());
+        Some(UTF16Selection { range: end..end, reversed: false })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        // 组合结束：发空 preedit 让 Go 侧清理预编辑态（GX 预制 Input 暂不渲染 preedit）。
+        crate::events::fire_event_full(
+            "ime_preedit", "", "onInput", "", 0.0, 0.0, "", 0.0, 0.0,
+        );
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        // IME 上屏 / 平台直接文本输入：UTF-8 原文回传（中文按 rune 由 Go 侧拼接）。
+        self.ime_text = text.to_string();
+        crate::events::fire_event_full(
+            "ime_commit", "", "onInput", text, 0.0, 0.0, "", 0.0, 0.0,
+        );
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        // IME 组合中（预编辑）：回传 preedit；Go 侧当前只记录不消费，真实文本
+        // 在 unmark/commit 时通过 replace_text_in_range 落定。
+        self.ime_text = new_text.to_string();
+        crate::events::fire_event_full(
+            "ime_preedit", "", "onInput", new_text, 0.0, 0.0, "", 0.0, 0.0,
+        );
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(0)
     }
 }
 
@@ -549,10 +683,16 @@ fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver
                     ..Default::default()
                 },
                 |window, cx| {
-                    let view = cx.new(|_| FrameView {
+                    let view = cx.new(|cx| FrameView {
                         mirror: mirror.clone(),
                         _resize_sub: None,
+                        focus_handle: cx.focus_handle(),
+                        ime_text: String::new(),
                     });
+                    // 根 view 常驻聚焦：GX 自绘输入框不占 GPUI 原生焦点，须主动
+                    // focus 才能让平台把 IME commit/preedit 送进 InputHandler。
+                    let fh = view.read(cx).focus_handle.clone();
+                    fh.focus(window, cx);
                     // resize → kind=resize / event=onResize（width/height 承载
                     // 新视口逻辑尺寸，node_id 为空，与 rust 后端 resize 事件同构）。
                     view.update(cx, |this, cx| {

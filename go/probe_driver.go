@@ -53,7 +53,7 @@ func (p *ProbeDriver) Capabilities() probe.Capabilities {
 			"pixel_readback: 同上，L3 视觉对比暂不支持",
 			"native-input: Apply 走 synthetic-tree，未经过 GPUI 原生输入转换",
 			"native-window: 结构 probe 无窗口",
-			"touch/ime: 未接入",
+			"touch: 未接入；ime: 后端已走原生 InputHandler 回传，probe Apply 仍走 synthetic-tree 不经此路",
 		},
 	}
 }

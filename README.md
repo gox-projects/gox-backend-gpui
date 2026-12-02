@@ -60,13 +60,19 @@ gox-backend/rust 一致：kind / node_id / event / text / x / y / mods）。
   rust 后端 paint.rs）。
 - 平台限制：`transform`（scale/rotate/translate）在 GPUI-CE 0.3 无元素级
   API（仅 svg 元素与 path-builder 带变换矩阵），普通 div 无法无损映射，
-  暂不渲染；苹果主题 showcase 未依赖 transform。仍待补：图片、输入框、
-  渐变、sticky、多窗口。
+  暂不渲染；苹果主题 showcase 未依赖 transform。仍待补：图片、渐变、
+  sticky、多窗口。
+- **文本/IME 输入（已支持）**：预制 Input 的点击聚焦 + 键盘/IME 文本输入
+  经 GPUI 原生 `InputHandler`（根 view 常驻 focus_handle，paint 期注册
+  `handle_input`）回传——ASCII 走 key 事件字符透传，中文等 IME 上屏走
+  `ime_commit`（UTF-8 原文），组合中文本走 `ime_preedit`。Go 侧 dispatcher
+  按 focusToken 写入焦点输入框，`TestInputCharCJK` + Xvfb 真机验证中文按
+  rune 正确拼接显示。
 - **窗口事件（M2）**：resize（kind=resize/event=onResize，width/height 承载
   新视口）、pointer_move、key（key 名 winit Debug 风格 + mods
-  ctrl+shift+alt+super，phase down/repeat）——事件 JSON 协议与
-  gox-backend/rust 完全一致，Go 翻译层零改动。hover 伪状态由 GPUI 内部
-  处理，不回传。
+  ctrl+shift+alt+super，phase down/repeat）、ime_commit/ime_preedit（text 为
+  UTF-8 文本）——事件 JSON 协议与 gox-backend/rust 完全一致，Go 翻译层零
+  改动。hover 伪状态由 GPUI 内部处理，不回传。
 - 单窗口。多窗口是后续任务。
 
 ## 构建

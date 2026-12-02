@@ -193,4 +193,28 @@ mod tests {
         assert_eq!(v["width"], 1024.0);
         assert_eq!(v["height"], 768.0);
     }
+
+    #[test]
+    fn ime_commit_event_carries_utf8_text() {
+        // IME 上屏的中文经 text 字段原样回传（Go 侧 ime_commit → InputChar 拼接）。
+        let _g = SINK_GUARD.lock().unwrap();
+        set_event_sink(resize_cb, std::ptr::null_mut());
+        fire_event_full("ime_commit", "", "onInput", "中文", 0.0, 0.0, "", 0.0, 0.0);
+        let v: serde_json::Value =
+            serde_json::from_str(&LAST_RESIZE.lock().unwrap().clone()).unwrap();
+        assert_eq!(v["kind"], "ime_commit");
+        assert_eq!(v["text"], "中文");
+        assert_eq!(v["event"], "onInput");
+    }
+
+    #[test]
+    fn ime_preedit_event_carries_utf8_text() {
+        let _g = SINK_GUARD.lock().unwrap();
+        set_event_sink(resize_cb, std::ptr::null_mut());
+        fire_event_full("ime_preedit", "", "onInput", "zhong", 0.0, 0.0, "", 0.0, 0.0);
+        let v: serde_json::Value =
+            serde_json::from_str(&LAST_RESIZE.lock().unwrap().clone()).unwrap();
+        assert_eq!(v["kind"], "ime_preedit");
+        assert_eq!(v["text"], "zhong");
+    }
 }
