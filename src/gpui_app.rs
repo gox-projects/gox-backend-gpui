@@ -81,11 +81,31 @@ struct TextInherit {
     color: u32,
     size: f32,
     weight: Option<f32>,
+    /// line-height（像素，0=默认 1.35×size）。GPUI 默认行高是黄金比例
+    /// 1.618×字号，与 rust 后端（cosmic-text Metrics，1.35×size）差 20%，
+    /// 必须显式对齐，否则同一场景 GPUI 端内容整体偏长。
+    line_h: f32,
 }
 
 impl Default for TextInherit {
     fn default() -> Self {
-        TextInherit { color: 0xFFFFFFFF, size: 14.0, weight: None }
+        TextInherit { color: 0xFFFFFFFF, size: 14.0, weight: None, line_h: 0.0 }
+    }
+}
+
+/// line-height 属性语义（与 rust 后端 style.rs line_height_of 一致）：
+/// 值 < 4 视为字号倍数，≥ 4 视为像素。返回像素值（0=未设置）。
+fn line_height_px(n: &SceneNode, size: f32) -> f32 {
+    let Some(v) = n.px("line-height") else {
+        return 0.0;
+    };
+    if v <= 0.0 {
+        return 0.0;
+    }
+    if v < 4.0 {
+        v * size
+    } else {
+        v
     }
 }
 
@@ -98,6 +118,7 @@ fn inherit_from(n: &SceneNode, inh: TextInherit) -> TextInherit {
             .unwrap_or(inh.color),
         size: n.px("font-size").unwrap_or(inh.size),
         weight: n.weight_prop().or(inh.weight),
+        line_h: line_height_px(n, n.px("font-size").unwrap_or(inh.size)).max(if n.px("line-height").is_none() { inh.line_h } else { 0.0 }),
     }
 }
 
@@ -134,8 +155,10 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     }
     if n.typ == NodeType::Text {
         let my = inherit_from(n, inh);
+        let lh = if my.line_h > 0.0 { my.line_h } else { my.size * 1.35 };
         let mut el = div()
             .text_size(px(my.size))
+            .line_height(px(lh))
             .text_color(rgba(my.color));
         if let Some(w) = my.weight {
             el = el.font_weight(FontWeight(w));

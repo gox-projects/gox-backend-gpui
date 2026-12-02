@@ -19,3 +19,6 @@ futures = "0.3"
 [profile.dev.package."*"]
 # GPUI 依赖树庞大，依赖整体 O0 编译过慢：依赖用 O2、本地代码保持快速迭代。
 opt-level = 2
+
+[patch.crates-io]
+gpui_ce_parley = { path = "third_party/gpui_ce_parley-patched" }
