@@ -51,9 +51,17 @@ gox-backend/rust 一致：kind / node_id / event / text / x / y / mods）。
   SetText / SetHandle / InsertBefore / RemoveChild / MoveChild /
   ReplaceChildren；目标缺失的动作丢弃（Host 全量重发兜底），无基线时 delta
   报错回落全量。
-- 渲染子集：div 布局（flex 方向/背景/圆角/内边距/gap/对齐）+ 文本
-  （字号/颜色/字重）+ click 事件。图片、滚动、输入框、渐变、阴影、
-  overflow、sticky 等待补。
+- 渲染子集（已支持）：div 布局（flex 方向/宽高/背景/圆角/内边距/gap/
+  对齐）+ 文本（字号/颜色/字重/行高）+ click 事件 + box-shadow（GPUI 原生
+  高斯阴影，苹果主题卡片/浮层对齐 Web/Rust）+ border/border-color/
+  border-width + opacity + position:absolute/inset（checkbox 勾、Switch 滑块）
+  + canvas-ops 矢量绘制（图标/SVG path，对齐 rust 后端）+ overflow
+  （hidden/clip/scroll/visible）+ z-index（子元素按值稳定排序绘制，对齐
+  rust 后端 paint.rs）。
+- 平台限制：`transform`（scale/rotate/translate）在 GPUI-CE 0.3 无元素级
+  API（仅 svg 元素与 path-builder 带变换矩阵），普通 div 无法无损映射，
+  暂不渲染；苹果主题 showcase 未依赖 transform。仍待补：图片、输入框、
+  渐变、sticky、多窗口。
 - **窗口事件（M2）**：resize（kind=resize/event=onResize，width/height 承载
   新视口）、pointer_move、key（key 名 winit Debug 风格 + mods
   ctrl+shift+alt+super，phase down/repeat）——事件 JSON 协议与
