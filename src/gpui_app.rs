@@ -210,6 +210,12 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     if let Some(r) = n.px("border-radius") {
         el = el.rounded(px(r));
     }
+    // box-shadow：苹果主题的卡片/分组/浮层阴影（GX token 如 "0 2px 8px 0 #00000033"）。
+    // Web/Rust 后端都支持，GPUI 此前完全忽略导致卡片"贴"在背景上、缺层次感。
+    // 用 gpui 原生 BoxShadow（真实高斯），与 Rust/Web 的 24 层近似视觉口径一致。
+    if let Some(bs) = n.prop("box-shadow").and_then(crate::canvas::parse_box_shadow) {
+        el = el.shadow(vec![bs]);
+    }
     // CSS border：border=颜色（rgba/hex/命名），border-width=宽度（默认四边
     // 一致；Radio 外圈、卡片 hairline、Tooltip 边框都走这条）。颜色解析失败
     // 不画边（与 rust 后端容错一致）。
@@ -225,6 +231,38 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     }
     if let Some(g) = n.px("gap") {
         el = el.gap(px(g));
+    }
+    // CSS position: absolute（checkbox 勾、Switch 滑块等）：脱离 flex 流，
+    // 相对最近 positioned 祖先偏移。taffy 的 Relative 是默认值且即 positioned，
+    // 方框上的 position:relative 无需显式写。
+    if n.prop("position")
+        .map(|s| s.trim().eq_ignore_ascii_case("absolute"))
+        .unwrap_or(false)
+    {
+        el.style().position = Some(gpui::Position::Absolute);
+    }
+    // inset：top/right/bottom/left（可为负，如勾标记 top:-2）。
+    for (k, v) in [
+        ("top", n.px("top")),
+        ("right", n.px("right")),
+        ("bottom", n.px("bottom")),
+        ("left", n.px("left")),
+    ] {
+        let Some(v) = v else { continue };
+        let len = gpui::Length::Definite(px(v).into());
+        let style = el.style();
+        match k {
+            "top" => style.inset.top = Some(len),
+            "right" => style.inset.right = Some(len),
+            "bottom" => style.inset.bottom = Some(len),
+            "left" => style.inset.left = Some(len),
+            _ => {}
+        }
+    }
+    // CSS opacity（组语义，对齐 rust 后端 apply_group_opacity）：GPUI 的
+    // .opacity() 是合成组透明，父祖自动影响子孙，无需手动累积。
+    if let Some(o) = n.prop("opacity").and_then(|s| s.trim().parse::<f32>().ok()) {
+        el = el.opacity(o.clamp(0.0, 1.0));
     }
     match n.prop("align-items") {
         Some("center") => el = el.items_center(),

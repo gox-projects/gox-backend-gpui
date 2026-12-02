@@ -5,9 +5,7 @@
 //! paint_quad 逐条绘制：rect（fill+stroke）、circle（四点贝塞尔圆）、line、
 //! path（SVG path 子集 M/L/H/V/C/Q/Z + 相对命令）。
 
-use gpui::{
-    point, px, rgba, PathBuilder, PaintQuad, Pixels, Point, Window,
-};
+use gpui::{point, px, rgba, BoxShadow, PaintQuad, PathBuilder, Pixels, Point, Window};
 
 /// 一条矢量指令（字段与 Go 端 canvas.Op 的 JSON tag 一致）。
 #[derive(Debug, Default, Clone)]
@@ -126,6 +124,46 @@ pub fn color_rgba(s: &str) -> Option<u32> {
         "yellow" => 0xe6c828ff,
         _ => return None,
     })
+}
+
+/// 解析 CSS/GX `box-shadow` token 为 GPUI 原生 BoxShadow。
+///
+/// 输入形如 `"0 2px 8px 0 #00000033"`（offsetX offsetY blur spread color），
+/// 与 gox-core 苹果主题 token、Rust/Web 后端 `parse_box_shadow` 同语义：
+///   - 前 4 个数值（可带 px 后缀）：offset-x / offset-y / blur / spread；
+///   - 颜色用 `color_rgba` 解析（#rrggbbaa / rgba() / 命名色），缺省 alpha<=0 时
+///     对齐 Rust/Web 取 90；
+///   - 数值不足 2 个（缺 offset）或颜色无法解析时返回 None（不画阴影）。
+///
+/// GPUI 原生 BoxShadow 走真实高斯模糊（`paint_drop_shadows`），比 Skia/Rust 的
+/// 24 层矩形近似更贴近 Apple HIG 的真实柔和阴影，视觉口径与 Web/Rust 一致。
+pub fn parse_box_shadow(s: &str) -> Option<BoxShadow> {
+    let mut nums: Vec<f32> = Vec::new();
+    let mut color: Option<u32> = None;
+    for f in s.split_whitespace() {
+        if let Some(c) = color_rgba(f) {
+            color = Some(c);
+            continue;
+        }
+        // 数值（可带 px 后缀）；颜色 token 已在上面消费，剩余非数值项直接放弃。
+        match f.trim().trim_end_matches("px").parse::<f32>() {
+            Ok(v) => nums.push(v),
+            Err(_) => break,
+        }
+    }
+    if nums.len() < 2 {
+        return None;
+    }
+    let c = color.unwrap_or(0x0000005a); // 默认黑 alpha=90（对齐 rust parse_box_shadow）
+    let ox = nums[0];
+    let oy = nums[1];
+    let blur = *nums.get(2).unwrap_or(&0.0);
+    let spread = *nums.get(3).unwrap_or(&0.0);
+    Some(
+        BoxShadow::new(px(ox), px(oy), rgba(c))
+            .blur_radius(px(blur))
+            .spread_radius(px(spread)),
+    )
 }
 
 /// 把指令列表画到窗口（坐标加 origin 偏移）。在 gpui::canvas 的 paint 回调调用。
@@ -540,5 +578,30 @@ mod tests {
         assert!((ops[0].r - 5.9).abs() < 1e-5);
         assert_eq!(ops[0].stroke_width, 1.65);
         assert_eq!(ops[1].d, "M1 1 L2 2");
+    }
+
+    #[test]
+    fn box_shadow_apple_tokens() {
+        // 苹果主题三档阴影 token：offset/blur/spread/颜色都应被正确解析。
+        let card = parse_box_shadow("0 2px 8px 0 #00000033").expect("card shadow");
+        assert_eq!(f32::from(card.offset.x), 0.0);
+        assert_eq!(f32::from(card.offset.y), 2.0);
+        assert_eq!(f32::from(card.blur_radius), 8.0);
+        assert_eq!(f32::from(card.spread_radius), 0.0);
+        assert!(!card.inset);
+
+        let modal = parse_box_shadow("0 20px 56px 0 #00000066").expect("modal shadow");
+        assert_eq!(f32::from(modal.offset.y), 20.0);
+        assert_eq!(f32::from(modal.blur_radius), 56.0);
+
+        // 带 spread 与 rgba() 颜色的通用写法。
+        let spread = parse_box_shadow("1.5 1px 12px 2px rgba(0,0,0,0.35)").expect("spread shadow");
+        assert_eq!(f32::from(spread.offset.x), 1.5);
+        assert_eq!(f32::from(spread.blur_radius), 12.0);
+        assert_eq!(f32::from(spread.spread_radius), 2.0);
+
+        // 缺 offset（只有一个数值）/ 非法输入返回 None（不画阴影，容错）。
+        assert!(parse_box_shadow("8px #00000033").is_none());
+        assert!(parse_box_shadow("").is_none());
     }
 }
