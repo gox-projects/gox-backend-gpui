@@ -1992,8 +1992,6 @@ dependencies = [
 [[package]]
 name = "gpui-ce"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7691a905fc9b283228c14b9b5ca93d002be88e203aa5878746152210b33c8dbf"
 dependencies = [
  "accesskit",
  "anyhow",

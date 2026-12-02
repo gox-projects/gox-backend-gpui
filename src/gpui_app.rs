@@ -209,6 +209,41 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     }
     if let Some(r) = n.px("border-radius") {
         el = el.rounded(px(r));
+    } else if let Some(pct) = n
+        .prop("border-radius")
+        .and_then(|v| v.trim().strip_suffix('%'))
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        // "50%" 按盒子短边换算（CSS 圆形头像口径，与 rust 后端 paint.rs 一致；
+        // 显式宽高缺省时忽略——showcase 无此场景）。
+        if let (Some(w), Some(h)) = (n.px("width"), n.px("height")) {
+            el = el.rounded(px(w.min(h).max(0.0) * pct / 100.0));
+        }
+    }
+    // 四角独立圆角 [TL,TR,BR,BL]：单角属性缺省沿用统一 border-radius（与
+    // rust 后端 paint.rs corners 语义一致）。
+    {
+        let corner = [
+            (n.px("border-top-left-radius"), "top_left"),
+            (n.px("border-top-right-radius"), "top_right"),
+            (n.px("border-bottom-right-radius"), "bottom_right"),
+            (n.px("border-bottom-left-radius"), "bottom_left"),
+        ];
+        let base = n.px("border-radius");
+        if corner.iter().any(|(v, _)| v.is_some()) {
+            let style = el.style();
+            for (v, k) in corner {
+                let Some(v) = v.or(base) else { continue };
+                let len: gpui::AbsoluteLength = px(v).into();
+                match k {
+                    "top_left" => style.corner_radii.top_left = Some(len),
+                    "top_right" => style.corner_radii.top_right = Some(len),
+                    "bottom_right" => style.corner_radii.bottom_right = Some(len),
+                    "bottom_left" => style.corner_radii.bottom_left = Some(len),
+                    _ => {}
+                }
+            }
+        }
     }
     // box-shadow：苹果主题的卡片/分组/浮层阴影（GX token 如 "0 2px 8px 0 #00000033"）。
     // Web/Rust 后端都支持，GPUI 此前完全忽略导致卡片"贴"在背景上、缺层次感。
@@ -219,7 +254,33 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     // CSS border：border=颜色（rgba/hex/命名），border-width=宽度（默认四边
     // 一致；Radio 外圈、卡片 hairline、Tooltip 边框都走这条）。颜色解析失败
     // 不画边（与 rust 后端容错一致）。
-    if let Some(bc) = n.prop("border").or(n.prop("border-color")) {
+    //
+    // 单边边框（RN 分隔线 borderBottomWidth:0.5 等）：声明了任一单边 width
+    // 时统一 border 让位（与 rust 后端 paint.rs edges 互斥语义一致）——未
+    // 声明的边回退到 border-width（缺省 0），即只画声明的边。
+    let edge_w = [
+        n.px("border-top-width"),
+        n.px("border-right-width"),
+        n.px("border-bottom-width"),
+        n.px("border-left-width"),
+    ];
+    if edge_w.iter().any(|e| e.is_some()) {
+        if let Some(c) = n
+            .prop("border-color")
+            .or(n.prop("border"))
+            .and_then(crate::canvas::color_rgba)
+        {
+            let def_w = n.px("border-width").unwrap_or(0.0);
+            let [t, r, btm, l] = edge_w;
+            let style = el.style();
+            style.border_widths.top = Some(gpui::AbsoluteLength::Pixels(px(t.unwrap_or(def_w))));
+            style.border_widths.right = Some(gpui::AbsoluteLength::Pixels(px(r.unwrap_or(def_w))));
+            style.border_widths.bottom =
+                Some(gpui::AbsoluteLength::Pixels(px(btm.unwrap_or(def_w))));
+            style.border_widths.left = Some(gpui::AbsoluteLength::Pixels(px(l.unwrap_or(def_w))));
+            el = el.border_color(rgba(c));
+        }
+    } else if let Some(bc) = n.prop("border").or(n.prop("border-color")) {
         if let Some(c) = crate::canvas::color_rgba(bc) {
             el = el.border_color(rgba(c));
             let bw = n.px("border-width").unwrap_or(1.0);

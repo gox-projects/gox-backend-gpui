@@ -22,3 +22,5 @@ opt-level = 2
 
 [patch.crates-io]
 gpui_ce_parley = { path = "third_party/gpui_ce_parley-patched" }
+# GoX 对齐补丁：测量尺寸/行高保持浮点（见 third_party/gpui_ce-patched 内注释）。
+gpui-ce = { path = "third_party/gpui_ce-patched" }
