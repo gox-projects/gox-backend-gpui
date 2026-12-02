@@ -12,7 +12,7 @@ use crate::mirror::SceneNode;
 use crate::binprotocol::NodeType;
 use futures::{channel::mpsc, StreamExt};
 use gpui::{
-    anchored, canvas as gpui_canvas, deferred, div, point, px, rgb, rgba, AnyElement, App,
+    anchored, canvas as gpui_canvas, deferred, div, point, px, rgba, AnyElement, App,
     AppContext, AsyncApp, Bounds, ClickEvent, Context, ElementId, Entity, FontWeight,
     InteractiveElement, IntoElement, Overflow, ParentElement, Render, SharedString, Size,
     StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions,
@@ -46,15 +46,26 @@ impl Render for FrameView {
         });
 
         let tree = self.mirror.read(cx).root.clone();
+        // 根背景色铺满整窗（对齐 rust 后端 render.rs::apply_frame 把 root.bg
+        // 作为 surface 清屏色的语义）。场景根节点可能写死 height（如 demo
+        // 的 640），全屏/最大化后窗口变大，只靠根节点自身的 bg 盒子会在下方
+        // 露出窗口底色——表现为"右边/下方留白"。外层 size_full 容器统一用
+        // root.bg 填充，保证任何视口尺寸下背景铺满；内容布局保持原尺寸不变。
+        let root_bg = tree
+            .as_ref()
+            .and_then(|r| r.prop("bg").or_else(|| r.prop("background-color")))
+            .and_then(crate::canvas::color_rgba)
+            .unwrap_or(0x0b10_20ff);
         let scene = match tree {
             Some(root) => render_node(&root, TextInherit::default(), cx),
-            None => div().size_full().bg(rgb(0x101014)).into_any_element(),
+            None => div().into_any_element(),
         };
         // 窗口级键盘监听：不能在 render() 里调 window.on_key_event——该 API 只能在
         // dispatch 节点打开的 paint 上下文调用（DispatchTree::active_node unwrap
         // panic）。挂到根元素 capture 相：覆盖全窗口、不依赖焦点、单相单次回调。
         div()
             .size_full()
+            .bg(rgba(root_bg))
             .capture_key_down(|ev: &gpui::KeyDownEvent, _window, _app| {
                 let k = &ev.keystroke;
                 crate::events::fire_event_full(
