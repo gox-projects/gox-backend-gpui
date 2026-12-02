@@ -18,6 +18,11 @@ extern int         gxgpui_window_draw(void* handle, const uint8_t* buf, int len)
 extern void        gxgpui_window_close(void* handle);
 extern int         gxgpui_available(void);
 
+// native-window 像素回读（X11 XGetImage 抓真实窗口像素，非 GPU framebuffer readback）。
+// 返回 0=成功；非 0 为错误码（1=无 DISPLAY 2=未找到窗口 3=不可见 4=XGetImage失败 5=分配失败）。
+extern int         gxgpui_window_readback(void* handle, uint8_t** out_rgba, int* out_len, int* out_w, int* out_h, uint64_t* out_xid);
+extern void        gxgpui_readback_free(uint8_t* ptr);
+
 // 定义在 bridge.c：C 跳板转发到 Go 导出的 goGpuiEventBridge。
 extern void gpui_event_trampoline(void* ctx, const char* json);
 */
@@ -25,6 +30,8 @@ import "C"
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
 	"unsafe"
 
 	gxscene "github.com/robertpanvip/gox-core/runtime/scene"
@@ -33,6 +40,9 @@ import (
 //export goGpuiEventBridge
 func goGpuiEventBridge(ctx unsafe.Pointer, jsonPtr *C.char) {
 	s := C.GoString(jsonPtr)
+	if os.Getenv("GX_GPUI_TRACE_EVENTS") != "" {
+		fmt.Fprintf(os.Stderr, "[gpui-event] %s\n", s)
+	}
 	var ev inputEvent
 	if err := json.Unmarshal([]byte(s), &ev); err != nil {
 		return
@@ -101,4 +111,43 @@ func cWindowDraw(handle unsafe.Pointer, buf []byte) int {
 // cWindowClose 投递 Shutdown 并释放 crate 侧句柄引用。
 func cWindowClose(handle unsafe.Pointer) {
 	C.gxgpui_window_close(handle)
+}
+
+// readbackErrText 把 C 侧错误码映射为可诊断文本（与 src/readback.rs 一致）。
+func readbackErrText(code int) string {
+	switch code {
+	case 1:
+		return "无 X11 DISPLAY（XOpenDisplay 失败）"
+	case 2:
+		return "按窗口标题未找到 X11 窗口"
+	case 3:
+		return "窗口不可见或尺寸为 0（尚未映射）"
+	case 4:
+		return "XGetImage 失败"
+	case 5:
+		return "像素数据超出可分配范围"
+	default:
+		return "未知错误码"
+	}
+}
+
+// cWindowReadback 抓取真实窗口 RGBA 像素（native-window readback）。
+// 返回的 rgba 是 Go 侧拷贝，C 侧 malloc 缓冲已释放。
+func cWindowReadback(handle unsafe.Pointer) (rgba []byte, w, h int, xid uint64, err error) {
+	if handle == nil {
+		return nil, 0, 0, 0, fmt.Errorf("gpui readback: 窗口未打开")
+	}
+	var ptr *C.uint8_t
+	var n, cw, ch C.int
+	var cxid C.uint64_t
+	rc := C.gxgpui_window_readback(handle, &ptr, &n, &cw, &ch, &cxid)
+	if rc != 0 {
+		return nil, 0, 0, 0, fmt.Errorf("gpui readback rc=%d: %s", int(rc), readbackErrText(int(rc)))
+	}
+	defer C.gxgpui_readback_free(ptr)
+	if ptr == nil || n <= 0 {
+		return nil, 0, 0, 0, fmt.Errorf("gpui readback: 空像素缓冲")
+	}
+	rgba = C.GoBytes(unsafe.Pointer(ptr), n)
+	return rgba, int(cw), int(ch), uint64(cxid), nil
 }

@@ -1952,7 +1952,9 @@ dependencies = [
  "futures",
  "gpui-ce",
  "gpui_ce_platform",
+ "libc",
  "serde_json",
+ "x11",
 ]
 
 [[package]]

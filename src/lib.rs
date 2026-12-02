@@ -17,6 +17,7 @@ pub mod events;
 pub mod frame;
 pub mod gpui_app;
 pub mod mirror;
+pub mod readback;
 
 use futures::channel::mpsc;
 use gpui::Size;
@@ -26,8 +27,10 @@ use std::sync::OnceLock;
 /// 应用线程通道（进程级单例：GPUI Application 每进程一次）。
 static APP_TX: OnceLock<mpsc::UnboundedSender<gpui_app::FrameMsg>> = OnceLock::new();
 
-/// 窗口句柄（v1 单窗口：仅作非空校验）。
-pub struct WindowHandle;
+/// 窗口句柄（v1 单窗口）。保存标题供 native-window 像素回读按 WM_NAME 定位窗口。
+pub struct WindowHandle {
+    pub title: String,
+}
 
 /// GPUI 编译进本 .so 即视为可用（真实窗口需要显示器，离屏不支持）。
 #[no_mangle]
@@ -52,17 +55,19 @@ pub extern "C" fn gxgpui_window_create(
         .to_string();
     events::set_event_sink(cb, ctx);
 
+    // 标题需在 app 线程（run_app 拥有）与窗口句柄（readback 按 WM_NAME 定位）各持一份。
+    let app_title = title.clone();
     APP_TX.get_or_init(|| {
         let (tx, rx) = mpsc::unbounded::<gpui_app::FrameMsg>();
         std::thread::Builder::new()
             .name("gx-gpui-app".into())
             .spawn(move || {
-                gpui_app::run_app(title, Size::new(w as f32, h as f32), rx);
+                gpui_app::run_app(app_title, Size::new(w as f32, h as f32), rx);
             })
             .expect("spawn gx-gpui-app thread");
         tx
     });
-    Box::into_raw(Box::new(WindowHandle)) as *mut std::os::raw::c_void
+    Box::into_raw(Box::new(WindowHandle { title })) as *mut std::os::raw::c_void
 }
 
 /// 传入一帧（全量 GRX1/GRX3）。拷贝后经 channel 投递给 GPUI 应用线程。

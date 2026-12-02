@@ -51,6 +51,25 @@ impl Render for FrameView {
                 f32::from(ev.position.y),
             );
         });
+        // L4 原生输入诊断：窗口级按下/抬起（与 on_click 命中测试共用 GPUI 事件系统）。
+        window.on_mouse_event(|ev: &gpui::MouseDownEvent, _phase, _window, _app| {
+            crate::events::fire_event(
+                "pointer_down",
+                "",
+                "",
+                f32::from(ev.position.x),
+                f32::from(ev.position.y),
+            );
+        });
+        window.on_mouse_event(|ev: &gpui::MouseUpEvent, _phase, _window, _app| {
+            crate::events::fire_event(
+                "pointer_up",
+                "",
+                "",
+                f32::from(ev.position.x),
+                f32::from(ev.position.y),
+            );
+        });
 
         let tree = self.mirror.read(cx).root.clone();
         // 根背景色铺满整窗（对齐 rust 后端 render.rs::apply_frame 把 root.bg
