@@ -210,6 +210,12 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     if let Some(r) = n.px("border-radius") {
         el = el.rounded(px(r));
     }
+    // box-shadow：苹果主题的卡片/分组/浮层阴影（GX token 如 "0 2px 8px 0 #00000033"）。
+    // Web/Rust 后端都支持，GPUI 此前完全忽略导致卡片"贴"在背景上、缺层次感。
+    // 用 gpui 原生 BoxShadow（真实高斯），与 Rust/Web 的 24 层近似视觉口径一致。
+    if let Some(bs) = n.prop("box-shadow").and_then(crate::canvas::parse_box_shadow) {
+        el = el.shadow(vec![bs]);
+    }
     // CSS border：border=颜色（rgba/hex/命名），border-width=宽度（默认四边
     // 一致；Radio 外圈、卡片 hairline、Tooltip 边框都走这条）。颜色解析失败
     // 不画边（与 rust 后端容错一致）。
