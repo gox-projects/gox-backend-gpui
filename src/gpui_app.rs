@@ -226,6 +226,38 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     if let Some(g) = n.px("gap") {
         el = el.gap(px(g));
     }
+    // CSS position: absolute（checkbox 勾、Switch 滑块等）：脱离 flex 流，
+    // 相对最近 positioned 祖先偏移。taffy 的 Relative 是默认值且即 positioned，
+    // 方框上的 position:relative 无需显式写。
+    if n.prop("position")
+        .map(|s| s.trim().eq_ignore_ascii_case("absolute"))
+        .unwrap_or(false)
+    {
+        el.style().position = Some(gpui::Position::Absolute);
+    }
+    // inset：top/right/bottom/left（可为负，如勾标记 top:-2）。
+    for (k, v) in [
+        ("top", n.px("top")),
+        ("right", n.px("right")),
+        ("bottom", n.px("bottom")),
+        ("left", n.px("left")),
+    ] {
+        let Some(v) = v else { continue };
+        let len = gpui::Length::Definite(px(v).into());
+        let style = el.style();
+        match k {
+            "top" => style.inset.top = Some(len),
+            "right" => style.inset.right = Some(len),
+            "bottom" => style.inset.bottom = Some(len),
+            "left" => style.inset.left = Some(len),
+            _ => {}
+        }
+    }
+    // CSS opacity（组语义，对齐 rust 后端 apply_group_opacity）：GPUI 的
+    // .opacity() 是合成组透明，父祖自动影响子孙，无需手动累积。
+    if let Some(o) = n.prop("opacity").and_then(|s| s.trim().parse::<f32>().ok()) {
+        el = el.opacity(o.clamp(0.0, 1.0));
+    }
     match n.prop("align-items") {
         Some("center") => el = el.items_center(),
         Some("flex-end") => el = el.items_end(),

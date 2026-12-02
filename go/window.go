@@ -3,6 +3,7 @@ package gpubackend
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -20,8 +21,9 @@ import (
 //   - 无 vsync/passthrough/debug_info/offscreen 能力（crate v1 未实现）；
 //   - take_fullsync 不存在，镜像失步只能靠 Version 跳号检测 + 全量重发兜底。
 type Window struct {
-	handle unsafe.Pointer
-	cfg    gxapp.WindowConfig
+	dumpSeq int
+	handle  unsafe.Pointer
+	cfg     gxapp.WindowConfig
 
 	regKey      uintptr // 全局注册表 key，Close 时注销
 	hasBase     bool    // 是否已成功建立基线镜像树
@@ -244,6 +246,11 @@ func (w *Window) Present(frame *gxapp.Frame) error {
 		if err != nil {
 			return fmt.Errorf("gpubackend: serialize frame: %w", err)
 		}
+	}
+
+	if p := os.Getenv("GX_DUMP_FRAME"); p != "" {
+		w.dumpSeq++
+		_ = os.WriteFile(fmt.Sprintf("%s-%04d.bin", p, w.dumpSeq), data, 0o644)
 	}
 
 	if rc := w.draw(data); rc != 0 {
