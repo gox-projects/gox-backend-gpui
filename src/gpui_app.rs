@@ -14,8 +14,8 @@ use futures::{channel::mpsc, StreamExt};
 use gpui::{
     canvas as gpui_canvas, div, px, rgb, rgba, AnyElement, App, AppContext, AsyncApp,
     Bounds, ClickEvent, Context, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, Size, StatefulInteractiveElement, Styled, TitlebarOptions,
-    Window, WindowBounds, WindowOptions,
+    Overflow, ParentElement, Render, SharedString, Size, StatefulInteractiveElement,
+    Styled, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
 /// 应用线程消息。
@@ -264,6 +264,14 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     if let Some(o) = n.prop("opacity").and_then(|s| s.trim().parse::<f32>().ok()) {
         el = el.opacity(o.clamp(0.0, 1.0));
     }
+    // CSS overflow：hidden/clip 裁剪、scroll/auto 可滚动，对齐 rust 后端
+    // parse_style.overflow。GPUI 的 style.overflow 两轴独立（Option<Overflow>），
+    // CSS 单值同时作用于两轴。scroll 需 id 才能跨帧保留滚动偏移，
+    // 见下方收尾处统一挂 id。
+    let (ov_x, ov_y) = parse_overflow(n);
+    el.style().overflow.x = Some(ov_x);
+    el.style().overflow.y = Some(ov_y);
+    let overflow_scroll = ov_x == Overflow::Scroll || ov_y == Overflow::Scroll;
     match n.prop("align-items") {
         Some("center") => el = el.items_center(),
         Some("flex-end") => el = el.items_end(),
@@ -276,34 +284,44 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         Some("space-between") => el = el.justify_between(),
         _ => {}
     }
+    // children：按 z-index 稳定排序后添加（对齐 rust 后端 paint.rs 的
+    // sort_by_key z_index：负值垫底、正值置顶、同值保持文档序）。GPUI 没有
+    // 元素级 z-index，靠子元素添加顺序决定绘制/命中前后（后添加者在上）。
+    // flat_children 先展开 Fragment（透明包装），与 rust 端口径一致。
+    let mut kids = flat_children(n);
+    kids.sort_by_key(|c| z_index_of(c));
+    for c in kids {
+        el = el.child(render_node(c, my, cx));
+    }
     // click 事件：节点声明了任意交互事件（onClick/onTap/onInput…）→ 挂 stateful
     // id + on_click，命中测试交给 GPUI（这正是相对自研 hit 的简化点）。事件名
     // 回传节点声明的第一个事件（Input 是 onInput，Button 是 onClick），host 翻译
-    // 层按名字派发对应 handler。注意 .id() 会把 Div 变成 Stateful<Div>（类型
-    // 变化），所以放在 children 之后收尾。
-    for c in flat_children(n) {
-        el = el.child(render_node(c, my, cx));
-    }
-    if !n.events.is_empty() {
+    // 层按名字派发对应 handler。overflow:scroll 也需 id 才能跨帧保留滚动偏移。
+    // 注意 .id() 会把 Div 变成 Stateful<Div>（类型变化），所以放在 children 之后收尾。
+    let has_events = !n.events.is_empty();
+    if has_events || overflow_scroll {
         let nid = n.nid;
         let ev_name = n
             .events
             .first()
             .cloned()
             .unwrap_or_else(|| "onClick".to_string());
-        return el
-            .id(ElementId::Name(SharedString::from(format!("n{}", nid))))
-            .on_click(cx.listener(move |_this, ev: &ClickEvent, _window, _cx| {
-                // gpui-ce 0.3：ClickEvent 是枚举（Mouse/Keyboard/Touch）。
-                let (x, y) = match ev {
-                    ClickEvent::Mouse(m) => {
-                        (f32::from(m.up.position.x), f32::from(m.up.position.y))
-                    }
-                    _ => (0.0, 0.0),
-                };
-                crate::events::fire_event("click", &nid.to_string(), &ev_name, x, y);
-            }))
-            .into_any_element();
+        let el = el.id(ElementId::Name(SharedString::from(format!("n{}", nid))));
+        if has_events {
+            return el
+                .on_click(cx.listener(move |_this, ev: &ClickEvent, _window, _cx| {
+                    // gpui-ce 0.3：ClickEvent 是枚举（Mouse/Keyboard/Touch）。
+                    let (x, y) = match ev {
+                        ClickEvent::Mouse(m) => {
+                            (f32::from(m.up.position.x), f32::from(m.up.position.y))
+                        }
+                        _ => (0.0, 0.0),
+                    };
+                    crate::events::fire_event("click", &nid.to_string(), &ev_name, x, y);
+                }))
+                .into_any_element();
+        }
+        return el.into_any_element();
     }
     el.into_any_element()
 }
@@ -316,6 +334,27 @@ fn flex_direction(n: &SceneNode) -> gpui::FlexDirection {
         // GoX 默认 column（对齐 CSS/RN 语义）。
         _ => gpui::FlexDirection::Column,
     }
+}
+
+/// CSS `overflow` → GPUI 两轴 Overflow（对齐 rust 后端 parse_style.overflow）：
+/// hidden→Hidden、scroll/auto→Scroll、clip→Clip、其余（含 visible/缺省）→Visible。
+/// 返回 (x, y)；CSS 单值同时作用于两轴。
+fn parse_overflow(n: &SceneNode) -> (Overflow, Overflow) {
+    let ov = match n.prop("overflow").map(|s| s.trim().to_ascii_lowercase()) {
+        Some(v) if v == "hidden" => Overflow::Hidden,
+        Some(v) if v == "scroll" || v == "auto" => Overflow::Scroll,
+        Some(v) if v == "clip" => Overflow::Clip,
+        _ => Overflow::Visible,
+    };
+    (ov, ov)
+}
+
+/// `z-index` → i32（对齐 rust 后端 parse_style：parse_px 后转 i32，缺省 0）。
+/// 负数垫底、正数置顶，同值保持文档序（稳定排序）。
+fn z_index_of(n: &SceneNode) -> i32 {
+    n.prop("z-index")
+        .and_then(|s| s.trim().trim_end_matches("px").parse::<f32>().ok())
+        .unwrap_or(0.0) as i32
 }
 
 impl SceneNode {
@@ -412,4 +451,83 @@ fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(props: &[(&str, &str)]) -> SceneNode {
+        SceneNode {
+            typ: NodeType::Div,
+            kind: "div".into(),
+            id: String::new(),
+            nid: 1,
+            text: String::new(),
+            props: props
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            events: vec![],
+            children: vec![],
+        }
+    }
+
+    #[test]
+    fn overflow_maps_css_values() {
+        assert_eq!(parse_overflow(&node(&[])), (Overflow::Visible, Overflow::Visible));
+        assert_eq!(
+            parse_overflow(&node(&[("overflow", "hidden")])),
+            (Overflow::Hidden, Overflow::Hidden)
+        );
+        assert_eq!(
+            parse_overflow(&node(&[("overflow", "clip")])),
+            (Overflow::Clip, Overflow::Clip)
+        );
+        assert_eq!(
+            parse_overflow(&node(&[("overflow", "scroll")])),
+            (Overflow::Scroll, Overflow::Scroll)
+        );
+        assert_eq!(
+            parse_overflow(&node(&[("overflow", "auto")])),
+            (Overflow::Scroll, Overflow::Scroll)
+        );
+        // 大小写 + 空白容错；非法/visible 回退 visible。
+        assert_eq!(
+            parse_overflow(&node(&[("overflow", "  HIDDEN ")])),
+            (Overflow::Hidden, Overflow::Hidden)
+        );
+        assert_eq!(
+            parse_overflow(&node(&[("overflow", "visible")])),
+            (Overflow::Visible, Overflow::Visible)
+        );
+        assert_eq!(
+            parse_overflow(&node(&[("overflow", "weird")])),
+            (Overflow::Visible, Overflow::Visible)
+        );
+    }
+
+    #[test]
+    fn z_index_parses_signed_px_and_default() {
+        assert_eq!(z_index_of(&node(&[])), 0);
+        assert_eq!(z_index_of(&node(&[("z-index", "5")])), 5);
+        assert_eq!(z_index_of(&node(&[("z-index", "-3")])), -3);
+        assert_eq!(z_index_of(&node(&[("z-index", "12px")])), 12);
+        assert_eq!(z_index_of(&node(&[("z-index", "2.9")])), 2); // 截断对齐 rust `as i32`
+        assert_eq!(z_index_of(&node(&[("z-index", "auto")])), 0); // 非法回退
+    }
+
+    #[test]
+    fn z_index_stable_sort_keeps_document_order() {
+        // 稳定排序：同 z-index 的节点保持原文档序。
+        let mut nodes = vec![
+            node(&[("z-index", "1")]),
+            node(&[("z-index", "-1")]),
+            node(&[("z-index", "1")]),
+            node(&[]), // 默认 0
+        ];
+        nodes.sort_by_key(|c| z_index_of(c));
+        let zs: Vec<i32> = nodes.iter().map(|c| z_index_of(c)).collect();
+        assert_eq!(zs, vec![-1, 0, 1, 1]);
+    }
 }

@@ -46,13 +46,9 @@ func (p *ProbeDriver) Capabilities() probe.Capabilities {
 		Backend:    "gpui",
 		Screenshot: false, Tree: true, Layout: true,
 		Click: true, Input: true, Scroll: true, Key: true, Focus: false,
-		// 平台输入：本 adapter 走合成事件，非原生输入链路。
-		Keyboard: true, Mouse: true,
-		Touch: false, IME: false, NativeWindow: false,
-		GPU: true, PixelReadback: false,
-		InputPath: "synthetic-tree",
-		Headless:  true, Offscreen: false, AppLoading: false, Readback: false,
-		Notes: "GPUI 结构观测：场景树+布局来自 gxscene(Taffy)；无 C ABI 像素回读；事件按场景树派发验证 L1 一致性",
+		// 本 adapter 走合成事件（synthetic-tree），非原生输入链路——见 Notes/Unsupported。
+		Headless: true, Offscreen: false, AppLoading: false, Readback: false,
+		Notes: "GPUI 结构观测：场景树+布局来自 gxscene(Taffy)；无 C ABI 像素回读；事件按 synthetic-tree 派发验证 L1 一致性",
 		Unsupported: []string{
 			"screenshot: GPUI Rust 侧未导出像素回读 C ABI",
 			"pixel_readback: 同上，L3 视觉对比暂不支持",

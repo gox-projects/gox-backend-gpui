@@ -33,12 +33,16 @@ func TestGPUIImplementsProbeDriver(t *testing.T) {
 	if !cap.Tree || !cap.Layout {
 		t.Fatalf("GPUI 应声明 Tree/Layout: %+v", cap)
 	}
-	// 诚实边界：无截图/回读/原生输入。
-	if cap.Screenshot || cap.PixelReadback || cap.NativeWindow {
-		t.Fatalf("GPUI 不应声明截图/回读/原生窗口: %+v", cap)
+	// 诚实边界：无截图/回读/离屏；输入走合成事件（见 Notes/Unsupported）。
+	if cap.Screenshot || cap.Readback || cap.Offscreen {
+		t.Fatalf("GPUI 不应声明截图/回读/离屏: %+v", cap)
 	}
-	if cap.InputPath != "synthetic-tree" {
-		t.Fatalf("InputPath 应为 synthetic-tree: %q", cap.InputPath)
+	// 事件能力按新协议独立声明：click/input/scroll/key 可用，focus 未接入。
+	if !cap.Click || !cap.Input || !cap.Key {
+		t.Fatalf("GPUI 应声明 Click/Input/Key: %+v", cap)
+	}
+	if cap.Focus {
+		t.Fatalf("GPUI 不应声明 Focus（未接入）: %+v", cap)
 	}
 	joined := strings.Join(cap.Unsupported, "|")
 	for _, key := range []string{"screenshot", "pixel_readback", "native-input"} {
