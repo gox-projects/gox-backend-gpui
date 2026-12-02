@@ -22,6 +22,7 @@ package gpubackend
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/robertpanvip/gox-core/runtime/probe"
 	gxscene "github.com/robertpanvip/gox-core/runtime/scene"
@@ -117,6 +118,12 @@ func (p *ProbeDriver) Apply(a probe.Action) error {
 	if a.Kind == "wait_idle" {
 		return nil
 	}
+	if a.Kind == "wait" {
+		if a.Ms > 0 {
+			time.Sleep(time.Duration(a.Ms) * time.Millisecond)
+		}
+		return nil
+	}
 	node := findNodeBySelector(p.root, a.NodeID)
 	if node == nil && (a.X != 0 || a.Y != 0) {
 		node = findNodeAtPoint(p.root, a.X, a.Y)
@@ -128,7 +135,11 @@ func (p *ProbeDriver) Apply(a probe.Action) error {
 	se := gxscene.NewSyntheticEvent(native, node, nil)
 	se.X, se.Y = a.X, a.Y
 	se.SetData(gxscene.EventFieldValue, a.Value)
-	if !node.DispatchBubble(native, gxscene.EventContext{Synthetic: se}) {
+	if a.Kind == "drag" {
+		se.SetData(gxscene.EventFieldDeltaX, a.ToX-a.X)
+		se.SetData(gxscene.EventFieldDeltaY, a.ToY-a.Y)
+	}
+	if !probe.DispatchDeepest(node, native, gxscene.EventContext{Synthetic: se}) {
 		return fmt.Errorf("gpui probe 事件 %q 未被消费", native)
 	}
 	return nil
@@ -142,29 +153,8 @@ func (p *ProbeDriver) Close() error {
 // 辅助：稳定选择器 / 坐标命中 / 事件名映射。
 // 与 rust probe_driver.go 保持完全一致的实现，确保跨后端 L1 行为可比。
 func findNodeBySelector(root *gxscene.Node, selector string) *gxscene.Node {
-	if selector == "" || root == nil {
-		return nil
-	}
-	var found *gxscene.Node
-	var walk func(*gxscene.Node)
-	walk = func(n *gxscene.Node) {
-		if found != nil || n == nil {
-			return
-		}
-		if n.ID.String() == selector {
-			found = n
-			return
-		}
-		if name, ok := n.Props["gx-name"].(string); ok && name == selector {
-			found = n
-			return
-		}
-		for _, c := range n.Children {
-			walk(c)
-		}
-	}
-	walk(root)
-	return found
+	// 阶段 3：统一委托给 core 的选择器实现，与 Rust/Skia/Web 语义一致。
+	return probe.FindSceneNode(root, selector)
 }
 
 func findNodeAtPoint(root *gxscene.Node, x, y float64) *gxscene.Node {
@@ -197,6 +187,12 @@ func nativeName(kind string) string {
 		return "onKeyDown"
 	case "keyup":
 		return "onKeyUp"
+	case "longpress":
+		return "onLongPress"
+	case "drag":
+		return "onDrag"
+	case "dblclick":
+		return "onDblClick"
 	default:
 		if len(kind) > 0 && kind[0] >= 'a' && kind[0] <= 'z' {
 			return "on" + strings.ToUpper(kind[:1]) + kind[1:]
