@@ -136,7 +136,7 @@ func (p *ProbeDriver) Apply(a probe.Action) error {
 		se.SetData(gxscene.EventFieldDeltaY, a.ToY-a.Y)
 	}
 	if !probe.DispatchDeepest(node, native, gxscene.EventContext{Synthetic: se}) {
-		return fmt.Errorf("gpui probe 事件 %q 未被消费", native)
+		return fmt.Errorf("gpui probe 事件 %q 未被消费: %w", native, probe.ErrEventNotConsumed)
 	}
 	return nil
 }
