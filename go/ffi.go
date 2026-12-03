@@ -34,7 +34,7 @@ import (
 	"os"
 	"unsafe"
 
-	gxscene "github.com/robertpanvip/gox-core/runtime/scene"
+	scene "github.com/robertpanvip/gox-core/runtime/scene"
 )
 
 //export goGpuiEventBridge
@@ -68,7 +68,7 @@ func publishMeasuredWire(text string) {
 	if err := json.Unmarshal([]byte(text), &rows); err != nil {
 		return
 	}
-	ms := make([]gxscene.Measured, 0, len(rows))
+	ms := make([]scene.Measured, 0, len(rows))
 	for _, r := range rows {
 		id, ok := r[0].(string)
 		if !ok || id == "" {
@@ -79,13 +79,13 @@ func publishMeasuredWire(text string) {
 		if !wok || !hok {
 			continue
 		}
-		ms = append(ms, gxscene.Measured{
-			ID: gxscene.ParseNodeID(id),
+		ms = append(ms, scene.Measured{
+			ID: scene.ParseNodeID(id),
 			W:  w,
 			H:  h,
 		})
 	}
-	gxscene.PublishMeasured(ms)
+	scene.PublishMeasured(ms)
 }
 
 // ---- C 调用的 Go 封装（window.go 只用这些，不直接 import "C"）----

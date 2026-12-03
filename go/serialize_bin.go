@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strconv"
 
-	gxscene "github.com/robertpanvip/gox-core/runtime/scene"
+	scene "github.com/robertpanvip/gox-core/runtime/scene"
 )
 
 // 二进制协议常量（与 PROTOCOL.md / Rust binprotocol.rs 对齐）
@@ -91,12 +91,12 @@ func binPropValue(v any) string {
 }
 
 // serializeFrameBin 把场景树序列化成二进制帧。
-func serializeFrameBin(root *gxscene.Node, width, height uint32) ([]byte, error) {
+func serializeFrameBin(root *scene.Node, width, height uint32) ([]byte, error) {
 	pool := newStrPool()
 	bf := &binFrame{pool: pool}
 
-	var build func(n *gxscene.Node, parent uint32) int
-	build = func(n *gxscene.Node, parent uint32) int {
+	var build func(n *scene.Node, parent uint32) int
+	build = func(n *scene.Node, parent uint32) int {
 		if n == nil {
 			return -1
 		}
@@ -104,10 +104,10 @@ func serializeFrameBin(root *gxscene.Node, width, height uint32) ([]byte, error)
 		bn := binNode{parent: parent}
 
 		switch n.Type {
-		case gxscene.NodeText:
+		case scene.NodeText:
 			bn.typ = typeText
 			bn.textOff = pool.add(n.Text)
-		case gxscene.NodeDiv:
+		case scene.NodeDiv:
 			bn.typ = typeDiv
 			bn.kindOff = pool.add(n.Kind)
 		default:
@@ -199,7 +199,7 @@ func serializeFrameBin(root *gxscene.Node, width, height uint32) ([]byte, error)
 // ---------- GRX3：NodeID uint64 直传 ----------
 //
 // GRX3（magic 0x33585247）：节点结构 40 字节，尾部新增 8 字节 node_id u64
-// 直传——Go runtime 的 Node.ID 本就是 uint64（gxscene.NodeID），旧协议把
+// 直传——Go runtime 的 Node.ID 本就是 uint64（scene.NodeID），旧协议把
 // 它字符串化进池纯属传输负担。GRX3 帧不再携带 id 字符串（id 池槽指向空串），
 // Rust 侧 SceneNode.nid 直接取整数身份，id 兜底匹配仍可用（空串跳过）。
 
@@ -209,12 +209,12 @@ const (
 )
 
 // serializeFrameBinV3 把场景树序列化成 GRX3 二进制帧（节点 40 字节 + u64 node_id）。
-func serializeFrameBinV3(root *gxscene.Node, width, height uint32) ([]byte, error) {
+func serializeFrameBinV3(root *scene.Node, width, height uint32) ([]byte, error) {
 	pool := newStrPool()
 	bf := &binFrame{pool: pool}
 
-	var build func(n *gxscene.Node, parent uint32) int
-	build = func(n *gxscene.Node, parent uint32) int {
+	var build func(n *scene.Node, parent uint32) int
+	build = func(n *scene.Node, parent uint32) int {
 		if n == nil {
 			return -1
 		}
@@ -222,10 +222,10 @@ func serializeFrameBinV3(root *gxscene.Node, width, height uint32) ([]byte, erro
 		bn := binNode{parent: parent}
 
 		switch n.Type {
-		case gxscene.NodeText:
+		case scene.NodeText:
 			bn.typ = typeText
 			bn.textOff = pool.add(n.Text)
-		case gxscene.NodeDiv:
+		case scene.NodeDiv:
 			bn.typ = typeDiv
 			bn.kindOff = pool.add(n.Kind)
 		default:

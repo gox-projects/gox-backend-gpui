@@ -20,19 +20,19 @@ import (
 	"time"
 
 	"github.com/robertpanvip/gox-core/runtime/probe"
-	gxscene "github.com/robertpanvip/gox-core/runtime/scene"
+	scene "github.com/robertpanvip/gox-core/runtime/scene"
 )
 
 func TestGPUIL4NativeInput(t *testing.T) {
-	tpl := gxscene.Template{Ops: []gxscene.Op{
-		{Code: gxscene.OpElem, Arg: "div"},
-		{Code: gxscene.OpAttr, Key: "gx-name", Arg: "native-input-root"},
-		{Code: gxscene.OpAttr, Key: "width", Arg: "400"},
-		{Code: gxscene.OpAttr, Key: "height", Arg: "300"},
-		{Code: gxscene.OpAttr, Key: "bg", Arg: "#0a84ff"},
-		{Code: gxscene.OpClose},
+	tpl := scene.Template{Ops: []scene.Op{
+		{Code: scene.OpElem, Arg: "div"},
+		{Code: scene.OpAttr, Key: "gx-name", Arg: "native-input-root"},
+		{Code: scene.OpAttr, Key: "width", Arg: "400"},
+		{Code: scene.OpAttr, Key: "height", Arg: "300"},
+		{Code: scene.OpAttr, Key: "bg", Arg: "#0a84ff"},
+		{Code: scene.OpClose},
 	}}
-	inst := gxscene.Render(tpl)
+	inst := scene.Render(tpl)
 	bp := &probe.AppBlueprint{
 		Name: "gpui-l4-e2e", Title: "GXGPUI-L4-E2E", Width: 400, Height: 300, Kind: "gx",
 		Build: func() any { return inst },

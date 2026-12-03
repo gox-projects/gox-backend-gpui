@@ -4,15 +4,15 @@ import (
 	"errors"
 	"sync"
 
-	gxapp "github.com/robertpanvip/gox-core/runtime/app"
+	app "github.com/robertpanvip/gox-core/runtime/app"
 )
 
-// Backend 实现 gxapp.Backend 接口：GPUI（Zed 社区版 gpui-ce）渲染后端。
+// Backend 实现 app.Backend 接口：GPUI（Zed 社区版 gpui-ce）渲染后端。
 //
 // 装配形态与 rustbackend 完全一致：
 //
-//	app := gxapp.Use(gpubackend.NewBackend())
-//	app.Render(func() any { return ui.App() }, gxapp.WindowConfig{...})
+//	app := app.Use(gpubackend.NewBackend())
+//	app.Render(func() any { return ui.App() }, app.WindowConfig{...})
 //	app.Run()
 //
 // errBackendWindowNil：NewWindow 不会被拒的情况，防御性兜底。
@@ -20,8 +20,8 @@ var errBackendWindowNil = errors.New("gpubackend: 创建窗口失败")
 
 type Backend struct{}
 
-// 确保满足接入接口（gxapp.Backend）。
-var _ gxapp.Backend = Backend{}
+// 确保满足接入接口（app.Backend）。
+var _ app.Backend = Backend{}
 
 // Name 返回后端标识。
 func (Backend) Name() string { return "gpui" }
@@ -44,8 +44,8 @@ func (Backend) InitBackend() error {
 func (Backend) ShutdownBackend() {}
 
 // Describe 实现可选描述接口。
-func (Backend) Describe() gxapp.BackendInfo {
-	return gxapp.BackendInfo{
+func (Backend) Describe() app.BackendInfo {
+	return app.BackendInfo{
 		Name:     "gpui",
 		Version:  Version(),
 		Protocol: "GRX3",
@@ -55,14 +55,14 @@ func (Backend) Describe() gxapp.BackendInfo {
 
 // Capabilities 实现可选能力声明。Incremental=true（GRX3 全量 + GRX3D delta）。
 // Transparent=false：GPUI v1 未接透明窗口；VSyncControl=false：GPUI 自管 present。
-func (Backend) Capabilities() gxapp.Capabilities {
-	return gxapp.Capabilities{
+func (Backend) Capabilities() app.Capabilities {
+	return app.Capabilities{
 		Incremental: true,
 	}
 }
 
 // NewWindow 为一扇窗口创建独立 Window 实例。
-func (Backend) NewWindow(cfg gxapp.WindowConfig) (gxapp.Window, error) {
+func (Backend) NewWindow(cfg app.WindowConfig) (app.Window, error) {
 	w := NewWindow()
 	if w == nil {
 		return nil, errBackendWindowNil
@@ -71,4 +71,4 @@ func (Backend) NewWindow(cfg gxapp.WindowConfig) (gxapp.Window, error) {
 }
 
 // NewBackend 返回 gpubackend 的接入接口值（gx.use(Backend) 的注入点）。
-func NewBackend() gxapp.Backend { return Backend{} }
+func NewBackend() app.Backend { return Backend{} }

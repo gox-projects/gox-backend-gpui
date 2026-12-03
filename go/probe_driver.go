@@ -10,7 +10,7 @@ package gpubackend
 // 能力现实（诚实声明，不伪造）：
 //   - GPUI Rust 侧 C ABI 当前仅 available/window_create/draw/close，未导出
 //     节点几何或像素回读，因此 Screenshot=false、PixelReadback=false；
-//   - 场景树布局尺寸取 gxscene.MeasuredSize（Taffy 实测回流），与 rust 结构
+//   - 场景树布局尺寸取 scene.MeasuredSize（Taffy 实测回流），与 rust 结构
 //     probe 同口径；绝对坐标 X/Y 无回流时置 0；
 //   - Apply 在 Go 侧按场景树派发合成事件（synthetic-tree），验证事件 handler
 //     逻辑跨后端一致，不伪装成原生输入；
@@ -25,12 +25,12 @@ import (
 	"time"
 
 	"github.com/robertpanvip/gox-core/runtime/probe"
-	gxscene "github.com/robertpanvip/gox-core/runtime/scene"
+	scene "github.com/robertpanvip/gox-core/runtime/scene"
 )
 
 // ProbeDriver 实现 probe.Driver（GPUI 结构观测模式）。
 type ProbeDriver struct {
-	root      *gxscene.Node
+	root      *scene.Node
 	width     int
 	height    int
 	loaded    bool
@@ -48,7 +48,7 @@ func (p *ProbeDriver) Capabilities() probe.Capabilities {
 		Click: true, Input: true, Scroll: true, Key: true, Focus: false,
 		// 本 adapter 走合成事件（synthetic-tree），非原生输入链路——见 Notes/Unsupported。
 		Headless: true, Offscreen: false, AppLoading: false, Readback: false,
-		Notes: "GPUI 结构观测：场景树+布局来自 gxscene(Taffy)；无 C ABI 像素回读；事件按 synthetic-tree 派发验证 L1 一致性",
+		Notes: "GPUI 结构观测：场景树+布局来自 scene(Taffy)；无 C ABI 像素回读；事件按 synthetic-tree 派发验证 L1 一致性",
 		Unsupported: []string{
 			"screenshot: GPUI Rust 侧未导出像素回读 C ABI",
 			"pixel_readback: 同上，L3 视觉对比暂不支持",
@@ -59,7 +59,7 @@ func (p *ProbeDriver) Capabilities() probe.Capabilities {
 	}
 }
 
-func (p *ProbeDriver) Load(root *gxscene.Node, width, height int) error {
+func (p *ProbeDriver) Load(root *scene.Node, width, height int) error {
 	if root == nil {
 		return fmt.Errorf("gpui probe: root 为空")
 	}
@@ -80,9 +80,9 @@ func (p *ProbeDriver) Load(root *gxscene.Node, width, height int) error {
 	return nil
 }
 
-// gpuiBoxProvider 从 gxscene.MeasuredSize 取 Taffy 实测尺寸（布局可观测面）。
-func gpuiBoxProvider(id gxscene.NodeID) (probe.Rect, probe.Rect, bool, bool) {
-	if m, ok := gxscene.MeasuredSize(id); ok {
+// gpuiBoxProvider 从 scene.MeasuredSize 取 Taffy 实测尺寸（布局可观测面）。
+func gpuiBoxProvider(id scene.NodeID) (probe.Rect, probe.Rect, bool, bool) {
+	if m, ok := scene.MeasuredSize(id); ok {
 		return probe.Rect{W: m.W, H: m.H}, probe.Rect{}, false, true
 	}
 	return probe.Rect{}, probe.Rect{}, false, false
@@ -128,14 +128,14 @@ func (p *ProbeDriver) Apply(a probe.Action) error {
 		return fmt.Errorf("gpui probe 动作 %q 未定位节点", a.Kind)
 	}
 	native := nativeName(a.Kind)
-	se := gxscene.NewSyntheticEvent(native, node, nil)
+	se := scene.NewSyntheticEvent(native, node, nil)
 	se.X, se.Y = a.X, a.Y
-	se.SetData(gxscene.EventFieldValue, a.Value)
+	se.SetData(scene.EventFieldValue, a.Value)
 	if a.Kind == "drag" {
-		se.SetData(gxscene.EventFieldDeltaX, a.ToX-a.X)
-		se.SetData(gxscene.EventFieldDeltaY, a.ToY-a.Y)
+		se.SetData(scene.EventFieldDeltaX, a.ToX-a.X)
+		se.SetData(scene.EventFieldDeltaY, a.ToY-a.Y)
 	}
-	if !probe.DispatchDeepest(node, native, gxscene.EventContext{Synthetic: se}) {
+	if !probe.DispatchDeepest(node, native, scene.EventContext{Synthetic: se}) {
 		return fmt.Errorf("gpui probe 事件 %q 未被消费: %w", native, probe.ErrEventNotConsumed)
 	}
 	return nil
@@ -148,19 +148,19 @@ func (p *ProbeDriver) Close() error {
 
 // 辅助：稳定选择器 / 坐标命中 / 事件名映射。
 // 与 rust probe_driver.go 保持完全一致的实现，确保跨后端 L1 行为可比。
-func findNodeBySelector(root *gxscene.Node, selector string) *gxscene.Node {
+func findNodeBySelector(root *scene.Node, selector string) *scene.Node {
 	// 阶段 3：统一委托给 core 的选择器实现，与 Rust/Skia/Web 语义一致。
 	return probe.FindSceneNode(root, selector)
 }
 
-func findNodeAtPoint(root *gxscene.Node, x, y float64) *gxscene.Node {
-	var found *gxscene.Node
-	var walk func(*gxscene.Node, float64, float64)
-	walk = func(n *gxscene.Node, ox, oy float64) {
+func findNodeAtPoint(root *scene.Node, x, y float64) *scene.Node {
+	var found *scene.Node
+	var walk func(*scene.Node, float64, float64)
+	walk = func(n *scene.Node, ox, oy float64) {
 		if found != nil || n == nil {
 			return
 		}
-		m, ok := gxscene.MeasuredSize(n.ID)
+		m, ok := scene.MeasuredSize(n.ID)
 		if ok && m.W > 0 && m.H > 0 {
 			if x >= ox && x <= ox+m.W && y >= oy && y <= oy+m.H && len(n.Children) == 0 {
 				found = n
@@ -197,13 +197,13 @@ func nativeName(kind string) string {
 	}
 }
 
-func countNodes(root *gxscene.Node) int {
+func countNodes(root *scene.Node) int {
 	if root == nil {
 		return 0
 	}
 	n := 0
-	var walk func(*gxscene.Node)
-	walk = func(x *gxscene.Node) {
+	var walk func(*scene.Node)
+	walk = func(x *scene.Node) {
 		if x == nil {
 			return
 		}

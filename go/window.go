@@ -9,12 +9,12 @@ import (
 	"time"
 	"unsafe"
 
-	gxapp "github.com/robertpanvip/gox-core/runtime/app"
-	gxscene "github.com/robertpanvip/gox-core/runtime/scene"
+	app "github.com/robertpanvip/gox-core/runtime/app"
+	scene "github.com/robertpanvip/gox-core/runtime/scene"
 	"github.com/robertpanvip/gox-core/runtime/scheduler"
 )
 
-// Window 实现 gxapp.Window / FramePresenter / HostedWindow / UIExecutor /
+// Window 实现 app.Window / FramePresenter / HostedWindow / UIExecutor /
 // Focuser / IdleWaker：GPUI 后端窗口。与 rustbackend.Window 同构，差异点：
 //   - GPUI 拥有事件循环（crate 内线程），Go Host 只经 Poll 消费回调投递的事件，
 //     无 gx_window_pump 式被动泵；
@@ -23,7 +23,7 @@ import (
 type Window struct {
 	dumpSeq int
 	handle  unsafe.Pointer
-	cfg     gxapp.WindowConfig
+	cfg     app.WindowConfig
 
 	regKey      uintptr // 全局注册表 key，Close 时注销
 	hasBase     bool    // 是否已成功建立基线镜像树
@@ -145,10 +145,10 @@ func (w *Window) consumeEvents() {
 
 // 编译期断言：Frame 契约 + 焦点能力 + Host 轮询驱动与唤醒注入。
 var (
-	_ gxapp.FramePresenter = (*Window)(nil)
-	_ gxapp.Focuser        = (*Window)(nil)
-	_ gxapp.HostedWindow   = (*Window)(nil)
-	_ gxapp.IdleWaker      = (*Window)(nil)
+	_ app.FramePresenter = (*Window)(nil)
+	_ app.Focuser        = (*Window)(nil)
+	_ app.HostedWindow   = (*Window)(nil)
+	_ app.IdleWaker      = (*Window)(nil)
 )
 
 // 全局注册表：C 回调的 ctx 是注册表 key（uintptr），避免把 Go 指针长期交给 C。
@@ -167,8 +167,8 @@ func NewWindow() *Window {
 	}
 }
 
-// Open 实现 gxapp.Window：创建 GPUI 窗口（事件循环随 crate 线程启动）并注册事件回调。
-func (w *Window) Open(cfg gxapp.WindowConfig) error {
+// Open 实现 app.Window：创建 GPUI 窗口（事件循环随 crate 线程启动）并注册事件回调。
+func (w *Window) Open(cfg app.WindowConfig) error {
 	w.cfg = cfg
 	windowsMu.Lock()
 	key := winSeq
@@ -190,7 +190,7 @@ func (w *Window) Open(cfg gxapp.WindowConfig) error {
 }
 
 // BindApp 启用增量动作流（Render 之后调用）。
-func (w *Window) BindApp(app *gxapp.App) {
+func (w *Window) BindApp(app *app.App) {
 	w.mu.Lock()
 	w.hasBase = false
 	w.lastVersion = 0
@@ -200,10 +200,10 @@ func (w *Window) BindApp(app *gxapp.App) {
 	}
 }
 
-// Present 实现 gxapp.FramePresenter：首帧全量快照，后续 frame.Changes 发增量
+// Present 实现 app.FramePresenter：首帧全量快照，后续 frame.Changes 发增量
 // （GRX3D delta → GPUI 镜像 Entity patch → cx.notify）。镜像一致性契约与
 // rustbackend 相同：draw 成功才推进基线；Version 跳号强制全量。
-func (w *Window) Present(frame *gxapp.Frame) error {
+func (w *Window) Present(frame *app.Frame) error {
 	if w.handle == nil || frame == nil || frame.Root == nil {
 		return nil
 	}
@@ -270,15 +270,15 @@ func (w *Window) draw(data []byte) int {
 	return cWindowDraw(w.handle, data)
 }
 
-// Draw 实现 gxapp.Window 兼容路径：未走 Frame 契约时每帧全量快照。
-func (w *Window) Draw(root *gxscene.Node) error {
-	return w.Present(&gxapp.Frame{Root: root, FullSync: true})
+// Draw 实现 app.Window 兼容路径：未走 Frame 契约时每帧全量快照。
+func (w *Window) Draw(root *scene.Node) error {
+	return w.Present(&app.Frame{Root: root, FullSync: true})
 }
 
-// Run 实现 gxapp.Window：no-op——GPUI 事件循环自驱，Host 主循环经 Poll 驱动。
+// Run 实现 app.Window：no-op——GPUI 事件循环自驱，Host 主循环经 Poll 驱动。
 func (w *Window) Run() error { return nil }
 
-// Poll 实现 gxapp.HostedWindow：GPUI 事件由 crate 线程回调投递，这里消费
+// Poll 实现 app.HostedWindow：GPUI 事件由 crate 线程回调投递，这里消费
 // 已投递事件并派发。窗口被关闭（用户点关闭按钮 → GPUI Shutdown → 后续
 // Host 调 Close）时 Host 通过 ShouldClose 判定退出。
 func (w *Window) Poll() error {
@@ -301,7 +301,7 @@ func (w *Window) Poll() error {
 	return nil
 }
 
-// ShouldClose 实现 gxapp.HostedWindow：RequestClose/Close 后为 true。
+// ShouldClose 实现 app.HostedWindow：RequestClose/Close 后为 true。
 func (w *Window) ShouldClose() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -315,7 +315,7 @@ func (w *Window) SetDispatcher(fn func(ev InputEvent)) {
 	w.mu.Unlock()
 }
 
-// Post 实现 gxapp.UIExecutor：任务投递到 Poll 排空（GPUI 后端无自驱 Run 泵，
+// Post 实现 app.UIExecutor：任务投递到 Poll 排空（GPUI 后端无自驱 Run 泵，
 // Poll 是唯一 UI 串行点）。postCh 仅做非阻塞唤醒信号，postQ 无界不丢。
 func (w *Window) Post(fn func()) error {
 	if fn == nil {
@@ -356,8 +356,8 @@ func (w *Window) drainPosts() {
 	}
 }
 
-// Focus 实现 gxapp.Focuser：聚焦意图注入事件通道，走 focus 事件闭环。
-func (w *Window) Focus(id gxscene.NodeID) {
+// Focus 实现 app.Focuser：聚焦意图注入事件通道，走 focus 事件闭环。
+func (w *Window) Focus(id scene.NodeID) {
 	if w.events == nil {
 		return
 	}
@@ -394,11 +394,11 @@ type InputEvent struct {
 	InputType     string  // beforeInput 输入类型
 	Data          string  // beforeInput 插入文本
 	Checked       bool    // change 选中态
-	// TouchesJSON / ChangedTouchesJSON 为触点 JSON 数组，EventContext 解析成 []gxscene.TouchPoint。
+	// TouchesJSON / ChangedTouchesJSON 为触点 JSON 数组，EventContext 解析成 []scene.TouchPoint。
 	TouchesJSON        string
 	ChangedTouchesJSON string
 
-	// 全量事件扩展字段（对齐 gxscene.EventField*）。
+	// 全量事件扩展字段（对齐 scene.EventField*）。
 	DataTransfer    string  // drag/drop 序列化数据
 	AnimationName   string  // animation* 动画名
 	PropertyName    string  // transition* 过渡属性名
@@ -415,9 +415,9 @@ type InputEvent struct {
 }
 
 // EventContext 把 Rust 回投的 InputEvent 转成统一合成事件上下文，供业务一行派发到
-// 场景树（node.DispatchBubble(ev.Event, ctx)）。字段按 gxscene.EventField* 约定填入，
+// 场景树（node.DispatchBubble(ev.Event, ctx)）。字段按 scene.EventField* 约定填入，
 // 与 Skia/Web 端口径一致，业务 handler 只读 SyntheticEvent 即可跨后端复用。
-func (ev InputEvent) EventContext(target *gxscene.Node) gxscene.EventContext {
+func (ev InputEvent) EventContext(target *scene.Node) scene.EventContext {
 	native := ev.Event
 	if native == "" {
 		// 兜底：click → onClick（首字母大写，NormalizeEventName 才会去 on 前缀）。
@@ -427,99 +427,99 @@ func (ev InputEvent) EventContext(target *gxscene.Node) gxscene.EventContext {
 		}
 		native = "on" + strings.ToUpper(k[:1]) + k[1:]
 	}
-	se := gxscene.NewSyntheticEvent(native, target, ev)
+	se := scene.NewSyntheticEvent(native, target, ev)
 	se.X, se.Y = float64(ev.X), float64(ev.Y)
 	if ev.Kind == "key" {
 		se.Key = ev.Text // key 类事件：Text 存键名；IME 类事件 Text 是输入文本，不填 Key
 	}
 	if ev.Value != "" {
-		se.SetData(gxscene.EventFieldValue, ev.Value)
+		se.SetData(scene.EventFieldValue, ev.Value)
 	}
 	if ev.Kind == "scroll" || ev.Kind == "wheel" {
-		se.SetData(gxscene.EventFieldScrollTop, float64(ev.ScrollTop))
-		se.SetData(gxscene.EventFieldScrollLeft, float64(ev.ScrollLeft))
+		se.SetData(scene.EventFieldScrollTop, float64(ev.ScrollTop))
+		se.SetData(scene.EventFieldScrollLeft, float64(ev.ScrollLeft))
 	}
 	if ev.Kind == "resize" {
-		se.SetData(gxscene.EventFieldWidth, float64(ev.Width))
-		se.SetData(gxscene.EventFieldHeight, float64(ev.Height))
+		se.SetData(scene.EventFieldWidth, float64(ev.Width))
+		se.SetData(scene.EventFieldHeight, float64(ev.Height))
 	}
 	// 核心交互事件扩展字段（与 Skia/Web 同口径）。
 	if ev.DeltaX != 0 || ev.DeltaY != 0 || ev.DeltaMode != 0 {
-		se.SetData(gxscene.EventFieldDeltaX, float64(ev.DeltaX))
-		se.SetData(gxscene.EventFieldDeltaY, float64(ev.DeltaY))
-		se.SetData(gxscene.EventFieldDeltaMode, float64(ev.DeltaMode))
+		se.SetData(scene.EventFieldDeltaX, float64(ev.DeltaX))
+		se.SetData(scene.EventFieldDeltaY, float64(ev.DeltaY))
+		se.SetData(scene.EventFieldDeltaMode, float64(ev.DeltaMode))
 	}
 	if ev.Code != "" {
-		se.SetData(gxscene.EventFieldCode, ev.Code)
+		se.SetData(scene.EventFieldCode, ev.Code)
 	}
 	if ev.Repeat {
-		se.SetData(gxscene.EventFieldRepeat, true)
+		se.SetData(scene.EventFieldRepeat, true)
 	}
 	if ev.Detail != 0 || ev.Buttons != 0 {
-		se.SetData(gxscene.EventFieldDetail, float64(ev.Detail))
-		se.SetData(gxscene.EventFieldButtons, float64(ev.Buttons))
+		se.SetData(scene.EventFieldDetail, float64(ev.Detail))
+		se.SetData(scene.EventFieldButtons, float64(ev.Buttons))
 	}
 	if ev.RelatedTarget != "" {
-		se.SetData(gxscene.EventFieldRelatedTarget, ev.RelatedTarget)
+		se.SetData(scene.EventFieldRelatedTarget, ev.RelatedTarget)
 	}
 	if ev.PointerID != 0 || ev.PointerType != "" || ev.Pressure != 0 || ev.IsPrimary {
-		se.SetData(gxscene.EventFieldPointerID, float64(ev.PointerID))
-		se.SetData(gxscene.EventFieldPointerType, ev.PointerType)
-		se.SetData(gxscene.EventFieldPressure, float64(ev.Pressure))
-		se.SetData(gxscene.EventFieldIsPrimary, ev.IsPrimary)
+		se.SetData(scene.EventFieldPointerID, float64(ev.PointerID))
+		se.SetData(scene.EventFieldPointerType, ev.PointerType)
+		se.SetData(scene.EventFieldPressure, float64(ev.Pressure))
+		se.SetData(scene.EventFieldIsPrimary, ev.IsPrimary)
 	}
 	if ev.InputType != "" || ev.Data != "" {
-		se.SetData(gxscene.EventFieldInputType, ev.InputType)
-		se.SetData(gxscene.EventFieldInputData, ev.Data)
+		se.SetData(scene.EventFieldInputType, ev.InputType)
+		se.SetData(scene.EventFieldInputData, ev.Data)
 	}
-	if gxscene.NormalizeEventName(native).Is(gxscene.EvChange) {
-		se.SetData(gxscene.EventFieldChecked, ev.Checked)
+	if scene.NormalizeEventName(native).Is(scene.EvChange) {
+		se.SetData(scene.EventFieldChecked, ev.Checked)
 	}
 	if ev.TouchesJSON != "" || ev.ChangedTouchesJSON != "" {
-		se.SetData(gxscene.EventFieldTouches, parseTouchPoints(ev.TouchesJSON))
-		se.SetData(gxscene.EventFieldChangedTouches, parseTouchPoints(ev.ChangedTouchesJSON))
+		se.SetData(scene.EventFieldTouches, parseTouchPoints(ev.TouchesJSON))
+		se.SetData(scene.EventFieldChangedTouches, parseTouchPoints(ev.ChangedTouchesJSON))
 	}
 	// 全量事件扩展字段（与 Skia/Web 同口径，只写有值的字段）。
 	if ev.DataTransfer != "" {
-		se.SetData(gxscene.EventFieldDataTransfer, ev.DataTransfer)
+		se.SetData(scene.EventFieldDataTransfer, ev.DataTransfer)
 	}
 	if ev.AnimationName != "" {
-		se.SetData(gxscene.EventFieldAnimationName, ev.AnimationName)
+		se.SetData(scene.EventFieldAnimationName, ev.AnimationName)
 	}
 	if ev.PropertyName != "" {
-		se.SetData(gxscene.EventFieldPropertyName, ev.PropertyName)
+		se.SetData(scene.EventFieldPropertyName, ev.PropertyName)
 	}
 	if ev.ElapsedTime != 0 {
-		se.SetData(gxscene.EventFieldElapsedTime, float64(ev.ElapsedTime))
+		se.SetData(scene.EventFieldElapsedTime, float64(ev.ElapsedTime))
 	}
 	if ev.PseudoElement != "" {
-		se.SetData(gxscene.EventFieldPseudoElement, ev.PseudoElement)
+		se.SetData(scene.EventFieldPseudoElement, ev.PseudoElement)
 	}
 	if ev.VisibilityState != "" {
-		se.SetData(gxscene.EventFieldVisibilityState, ev.VisibilityState)
+		se.SetData(scene.EventFieldVisibilityState, ev.VisibilityState)
 	}
 	if ev.Persisted {
-		se.SetData(gxscene.EventFieldPersisted, true)
+		se.SetData(scene.EventFieldPersisted, true)
 	}
 	if ev.CurrentTime != 0 {
-		se.SetData(gxscene.EventFieldCurrentTime, float64(ev.CurrentTime))
+		se.SetData(scene.EventFieldCurrentTime, float64(ev.CurrentTime))
 	}
 	if ev.Duration != 0 {
-		se.SetData(gxscene.EventFieldDuration, float64(ev.Duration))
+		se.SetData(scene.EventFieldDuration, float64(ev.Duration))
 	}
 	if ev.Volume != 0 {
-		se.SetData(gxscene.EventFieldVolume, float64(ev.Volume))
+		se.SetData(scene.EventFieldVolume, float64(ev.Volume))
 	}
 	if ev.Muted {
-		se.SetData(gxscene.EventFieldMuted, true)
+		se.SetData(scene.EventFieldMuted, true)
 	}
 	if ev.ClipboardData != "" {
-		se.SetData(gxscene.EventFieldClipboardData, ev.ClipboardData)
+		se.SetData(scene.EventFieldClipboardData, ev.ClipboardData)
 	}
 	if ev.CompositionData != "" {
-		se.SetData(gxscene.EventFieldCompositionData, ev.CompositionData)
+		se.SetData(scene.EventFieldCompositionData, ev.CompositionData)
 	}
-	return gxscene.EventContext{Raw: ev, Synthetic: se}
+	return scene.EventContext{Raw: ev, Synthetic: se}
 }
 
 type touchWire struct {
@@ -535,7 +535,7 @@ type touchWire struct {
 }
 
 // parseTouchPoints 把触点 JSON 数组解析成统一结构；空串/坏 JSON 返回 nil（可选字段）。
-func parseTouchPoints(s string) []gxscene.TouchPoint {
+func parseTouchPoints(s string) []scene.TouchPoint {
 	if s == "" {
 		return nil
 	}
@@ -543,9 +543,9 @@ func parseTouchPoints(s string) []gxscene.TouchPoint {
 	if err := json.Unmarshal([]byte(s), &wire); err != nil {
 		return nil
 	}
-	out := make([]gxscene.TouchPoint, 0, len(wire))
+	out := make([]scene.TouchPoint, 0, len(wire))
 	for _, t := range wire {
-		out = append(out, gxscene.TouchPoint{
+		out = append(out, scene.TouchPoint{
 			ID: t.ID, X: t.X, Y: t.Y, PageX: t.PageX, PageY: t.PageY,
 			RadiusX: t.RadiusX, RadiusY: t.RadiusY, Force: t.Force, TargetID: t.TargetID,
 		})
@@ -566,7 +566,7 @@ func (w *Window) FrameClock() scheduler.FrameClock {
 	return w.frameClock
 }
 
-// SetWakeHook 实现 gxapp.IdleWaker：Host 注入主循环空闲打断函数。
+// SetWakeHook 实现 app.IdleWaker：Host 注入主循环空闲打断函数。
 func (w *Window) SetWakeHook(fn func()) {
 	w.mu.Lock()
 	w.wakeHook = fn
@@ -613,7 +613,7 @@ func (w *Window) RequestClose() {
 	cWindowClose(handle)
 }
 
-// Close 实现 gxapp.Window：投递 Shutdown 并注销回调注册表。
+// Close 实现 app.Window：投递 Shutdown 并注销回调注册表。
 func (w *Window) Close() error {
 	w.mu.Lock()
 	if w.closed {
@@ -637,7 +637,7 @@ func (w *Window) Close() error {
 }
 
 // Config 返回窗口创建配置。
-func (w *Window) Config() gxapp.WindowConfig { return w.cfg }
+func (w *Window) Config() app.WindowConfig { return w.cfg }
 
 // Version 返回 C ABI 版本探测文本（gpui backend 无版本串，可用性即返回值）。
 func Version() string {

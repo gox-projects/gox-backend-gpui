@@ -21,17 +21,17 @@ import (
 	"time"
 
 	"github.com/robertpanvip/gox-core/runtime/probe"
-	gxscene "github.com/robertpanvip/gox-core/runtime/scene"
+	scene "github.com/robertpanvip/gox-core/runtime/scene"
 )
 
 func TestNativeWindowReadbackE2E(t *testing.T) {
 	// 单一大面积红色矩形：若回读是真实像素，PNG 中必有大量红色像素。
-	scene := gxscene.Render(gxscene.Template{Ops: []gxscene.Op{
-		{Code: gxscene.OpElem, Arg: "div"},
-		{Code: gxscene.OpAttr, Key: "width", Arg: "400"},
-		{Code: gxscene.OpAttr, Key: "height", Arg: "300"},
-		{Code: gxscene.OpAttr, Key: "bg", Arg: "#ff0000"},
-		{Code: gxscene.OpClose},
+	scene := scene.Render(scene.Template{Ops: []scene.Op{
+		{Code: scene.OpElem, Arg: "div"},
+		{Code: scene.OpAttr, Key: "width", Arg: "400"},
+		{Code: scene.OpAttr, Key: "height", Arg: "300"},
+		{Code: scene.OpAttr, Key: "bg", Arg: "#ff0000"},
+		{Code: scene.OpClose},
 	}})
 	bp := &probe.AppBlueprint{
 		Name: "gpui-readback-e2e", Title: "GXGPUI-READBACK-E2E",

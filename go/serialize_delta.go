@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"strconv"
 
-	gxscene "github.com/robertpanvip/gox-core/runtime/scene"
+	scene "github.com/robertpanvip/gox-core/runtime/scene"
 )
 
 // 增量动作协议 GRX2：只传变化字段 / 结构动作，Rust 侧按 nodeID 打补丁到本地镜像树。
@@ -40,7 +40,7 @@ type deltaAction struct {
 
 // findNodeByID 在当前场景树中按稳定 id 查找节点（供 ReplaceChildren/InsertBefore
 // 在 Change.Value 为 nil 时从最新树回填子树内容）。
-func findNodeByID(root *gxscene.Node, id string) *gxscene.Node {
+func findNodeByID(root *scene.Node, id string) *scene.Node {
 	if root == nil {
 		return nil
 	}
@@ -56,8 +56,8 @@ func findNodeByID(root *gxscene.Node, id string) *gxscene.Node {
 }
 
 // subtreeOf 取 Change 携带的子树：优先用 Value(*Node)，为空则从最新 root 按 ChildID 查。
-func subtreeOf(c gxscene.Change, root *gxscene.Node) *gxscene.Node {
-	if sub, ok := c.Value.(*gxscene.Node); ok && sub != nil {
+func subtreeOf(c scene.Change, root *scene.Node) *scene.Node {
+	if sub, ok := c.Value.(*scene.Node); ok && sub != nil {
 		return sub
 	}
 	return findNodeByID(root, c.ChildID)
@@ -65,7 +65,7 @@ func subtreeOf(c gxscene.Change, root *gxscene.Node) *gxscene.Node {
 
 // serializeDelta 把 changes 序列化成 GRX2 动作帧。
 // 返回 (bytes, ok)：ok=false 表示存在无法编码的动作，需回退 GRX1 全量快照。
-func serializeDelta(changes []gxscene.Change, root *gxscene.Node, width, height uint32) ([]byte, bool) {
+func serializeDelta(changes []scene.Change, root *scene.Node, width, height uint32) ([]byte, bool) {
 	if len(changes) == 0 {
 		return nil, true // 无变化
 	}
@@ -80,7 +80,7 @@ func serializeDelta(changes []gxscene.Change, root *gxscene.Node, width, height 
 	// 保留阈值只会把合法的大批量结构变化（如 <For> 一次增删 >4 项）误降级为全量，
 	// 失去增量意义，故移除。真正的编码失败（子树缺失、未知动作类型）仍回退全量。
 
-	addBlob := func(sub *gxscene.Node) (off, length uint32, ok bool) {
+	addBlob := func(sub *scene.Node) (off, length uint32, ok bool) {
 		if sub == nil {
 			return 0, 0, false
 		}
@@ -96,21 +96,21 @@ func serializeDelta(changes []gxscene.Change, root *gxscene.Node, width, height 
 
 	for _, c := range changes {
 		switch c.Kind {
-		case gxscene.ChangeSetAttr:
+		case scene.ChangeSetAttr:
 			acts = append(acts, deltaAction{
 				kind: actSetAttr, nodeID: pool.add(c.NodeID),
 				key: pool.add(c.Key), val: pool.add(binPropValue(c.Value)),
 			})
-		case gxscene.ChangeSetText:
+		case scene.ChangeSetText:
 			s, _ := c.Value.(string)
 			acts = append(acts, deltaAction{
 				kind: actSetText, nodeID: pool.add(c.NodeID), val: pool.add(s),
 			})
-		case gxscene.ChangeSetHandler:
+		case scene.ChangeSetHandler:
 			acts = append(acts, deltaAction{
 				kind: actSetHandle, nodeID: pool.add(c.NodeID), key: pool.add(c.Key),
 			})
-		case gxscene.ChangeInsertBefore:
+		case scene.ChangeInsertBefore:
 			// Value 是完整子树；BeforeID 为空表示追加末尾。
 			// 注意：insert 后子树是新对象，root 中已包含它，故 Value=nil 时可按 ChildID 查。
 			off, n, ok := addBlob(subtreeOf(c, root))
@@ -121,7 +121,7 @@ func serializeDelta(changes []gxscene.Change, root *gxscene.Node, width, height 
 				kind: actInsertBefore, nodeID: pool.add(c.NodeID),
 				childID: off, beforeID: pool.add(c.BeforeID), val: n,
 			})
-		case gxscene.ChangeReplaceChildren:
+		case scene.ChangeReplaceChildren:
 			// host 通常传 nil（"后端按 NodeID 重读 children"）；从最新 root 取该节点整棵子树。
 			sub := findNodeByID(root, c.NodeID)
 			off, n, ok := addBlob(sub)
@@ -132,12 +132,12 @@ func serializeDelta(changes []gxscene.Change, root *gxscene.Node, width, height 
 				kind: actReplaceChildren, nodeID: pool.add(c.NodeID),
 				childID: off, val: n,
 			})
-		case gxscene.ChangeRemoveChild:
+		case scene.ChangeRemoveChild:
 			acts = append(acts, deltaAction{
 				kind: actRemoveChild, nodeID: pool.add(c.NodeID),
 				childID: pool.add(c.ChildID),
 			})
-		case gxscene.ChangeMoveChild:
+		case scene.ChangeMoveChild:
 			acts = append(acts, deltaAction{
 				kind: actMoveChild, nodeID: pool.add(c.NodeID),
 				childID: pool.add(c.ChildID), beforeID: pool.add(c.BeforeID),
@@ -206,7 +206,7 @@ func parseChangeID(s string) (uint64, bool) {
 // serializeDeltaV3 把 changes 序列化成 GRX3 动作帧（id u64 直传）。
 // 返回 (bytes, ok)：ok=false 表示存在无法编码的动作（非数字 id / 子树缺失），
 // 调用方回退 GRX1 全量快照。
-func serializeDeltaV3(changes []gxscene.Change, root *gxscene.Node, width, height uint32) ([]byte, bool) {
+func serializeDeltaV3(changes []scene.Change, root *scene.Node, width, height uint32) ([]byte, bool) {
 	if len(changes) == 0 {
 		return nil, true
 	}
@@ -223,7 +223,7 @@ func serializeDeltaV3(changes []gxscene.Change, root *gxscene.Node, width, heigh
 	var acts []v3Action
 	var blobs []byte
 
-	addBlob := func(sub *gxscene.Node) (off, length uint32, ok bool) {
+	addBlob := func(sub *scene.Node) (off, length uint32, ok bool) {
 		if sub == nil {
 			return 0, 0, false
 		}
@@ -243,21 +243,21 @@ func serializeDeltaV3(changes []gxscene.Change, root *gxscene.Node, width, heigh
 			return nil, false
 		}
 		switch c.Kind {
-		case gxscene.ChangeSetAttr:
+		case scene.ChangeSetAttr:
 			acts = append(acts, v3Action{
 				kind: actSetAttr, nodeID: nodeID,
 				keyOff: pool.add(c.Key), valOff: pool.add(binPropValue(c.Value)),
 			})
-		case gxscene.ChangeSetText:
+		case scene.ChangeSetText:
 			s, _ := c.Value.(string)
 			acts = append(acts, v3Action{
 				kind: actSetText, nodeID: nodeID, valOff: pool.add(s),
 			})
-		case gxscene.ChangeSetHandler:
+		case scene.ChangeSetHandler:
 			acts = append(acts, v3Action{
 				kind: actSetHandle, nodeID: nodeID, keyOff: pool.add(c.Key),
 			})
-		case gxscene.ChangeInsertBefore:
+		case scene.ChangeInsertBefore:
 			beforeID, ok := parseChangeID(c.BeforeID)
 			if !ok {
 				return nil, false
@@ -270,7 +270,7 @@ func serializeDeltaV3(changes []gxscene.Change, root *gxscene.Node, width, heigh
 				kind: actInsertBefore, nodeID: nodeID, beforeID: beforeID,
 				blobOff: off, blobLen: n,
 			})
-		case gxscene.ChangeReplaceChildren:
+		case scene.ChangeReplaceChildren:
 			sub := findNodeByID(root, c.NodeID)
 			off, n, bok := addBlob(sub)
 			if !bok {
@@ -280,13 +280,13 @@ func serializeDeltaV3(changes []gxscene.Change, root *gxscene.Node, width, heigh
 				kind: actReplaceChildren, nodeID: nodeID,
 				blobOff: off, blobLen: n,
 			})
-		case gxscene.ChangeRemoveChild:
+		case scene.ChangeRemoveChild:
 			childID, ok := parseChangeID(c.ChildID)
 			if !ok {
 				return nil, false
 			}
 			acts = append(acts, v3Action{kind: actRemoveChild, nodeID: nodeID, childID: childID})
-		case gxscene.ChangeMoveChild:
+		case scene.ChangeMoveChild:
 			childID, ok1 := parseChangeID(c.ChildID)
 			beforeID, ok2 := parseChangeID(c.BeforeID)
 			if !ok1 || !ok2 {

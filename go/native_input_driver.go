@@ -22,7 +22,7 @@ import (
 	"time"
 
 	"github.com/robertpanvip/gox-core/runtime/probe"
-	gxscene "github.com/robertpanvip/gox-core/runtime/scene"
+	scene "github.com/robertpanvip/gox-core/runtime/scene"
 )
 
 // NativeInputDriver 在真实窗口回读之上叠加原生输入转换链路。
@@ -83,7 +83,7 @@ func (p *NativeInputDriver) dispatch(ev InputEvent) {
 		p.lastNote = "root nil"
 		return
 	}
-	var target *gxscene.Node
+	var target *scene.Node
 	if ev.NodeID != "" {
 		target = findNodeByID(root, ev.NodeID)
 	}

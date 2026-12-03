@@ -3,7 +3,7 @@ package gpubackend
 // native_window_driver.go：GPUI 真实窗口 Probe / AppDriver（架构整改阶段 9，GPUI 像素回读）。
 //
 // 与 ProbeDriver（结构观测、无窗口、synthetic-tree）的本质区别：
-//   - LoadApp 用真实 gpubackend.Window（gxapp.OpenWith 会调 Window.Open →
+//   - LoadApp 用真实 gpubackend.Window（app.OpenWith 会调 Window.Open →
 //     gxgpui_window_create 启动 GPUI 事件循环并开真实 X11 窗口）；
 //   - Snapshot(Screenshot=true) 经 gxgpui_window_readback（XGetImage）抓真实
 //     窗口像素，编码 PNG + sha256——真实可视觉评判的像素，可参与 Golden Diff；
@@ -21,16 +21,16 @@ import (
 	"fmt"
 	"time"
 
-	gxapp "github.com/robertpanvip/gox-core/runtime/app"
+	app "github.com/robertpanvip/gox-core/runtime/app"
 	"github.com/robertpanvip/gox-core/runtime/probe"
-	gxscene "github.com/robertpanvip/gox-core/runtime/scene"
+	scene "github.com/robertpanvip/gox-core/runtime/scene"
 )
 
 // NativeWindowProbeDriver 是带真实窗口与像素回读的 GPUI 探针驱动。
 type NativeWindowProbeDriver struct {
 	*ProbeDriver
 	win       *Window
-	app       *gxapp.App
+	app       *app.App
 	blueprint *probe.AppBlueprint
 	cfg       probe.OffscreenConfig
 	xid       uint64
@@ -74,7 +74,7 @@ func (p *NativeWindowProbeDriver) Capabilities() probe.Capabilities {
 	return c
 }
 
-// LoadApp 用真实 GPUI 窗口装载 GX 应用，走完整 gxapp 生命周期与 Present 绘制。
+// LoadApp 用真实 GPUI 窗口装载 GX 应用，走完整 app 生命周期与 Present 绘制。
 func (p *NativeWindowProbeDriver) LoadApp(blueprint *probe.AppBlueprint, cfg probe.OffscreenConfig) error {
 	if blueprint == nil || blueprint.Build == nil {
 		return fmt.Errorf("gpui native-window: blueprint/Build 为空")
@@ -90,11 +90,11 @@ func (p *NativeWindowProbeDriver) LoadApp(blueprint *probe.AppBlueprint, cfg pro
 		return fmt.Errorf("gpui native-window: 仅支持 native-window，收到 %q", cfg.Mode)
 	}
 
-	wcfg := gxapp.WindowConfig{
+	wcfg := app.WindowConfig{
 		Title: blueprint.Title, Width: cfg.Width, Height: cfg.Height, Backend: "gpui",
 	}
 	w := NewWindow()
-	app, err := gxapp.OpenWith(wcfg, w)
+	app, err := app.OpenWith(wcfg, w)
 	if err != nil {
 		return fmt.Errorf("gpui native-window OpenWith: %w", err)
 	}
@@ -288,7 +288,7 @@ func (p *NativeWindowProbeDriver) Close() error {
 		p.win = nil
 	}
 	p.loaded = false
-	p.root = (*gxscene.Node)(nil)
+	p.root = (*scene.Node)(nil)
 	return err
 }
 

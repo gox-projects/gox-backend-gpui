@@ -7,20 +7,20 @@ import (
 	"testing"
 
 	"github.com/robertpanvip/gox-core/runtime/probe"
-	gxscene "github.com/robertpanvip/gox-core/runtime/scene"
+	scene "github.com/robertpanvip/gox-core/runtime/scene"
 )
 
-func gpuiProbeScene() *gxscene.Node {
-	return gxscene.Render(gxscene.Template{Ops: []gxscene.Op{
-		{Code: gxscene.OpElem, Arg: "div"},
-		{Code: gxscene.OpAttr, Key: "gx-name", Arg: "root"},
-		{Code: gxscene.OpAttr, Key: "width", Arg: "200"},
-		{Code: gxscene.OpAttr, Key: "height", Arg: "100"},
-		{Code: gxscene.OpElem, Arg: "span"},
-		{Code: gxscene.OpAttr, Key: "gx-name", Arg: "label"},
-		{Code: gxscene.OpChildText, Arg: "Hello GPUI"},
-		{Code: gxscene.OpClose},
-		{Code: gxscene.OpClose},
+func gpuiProbeScene() *scene.Node {
+	return scene.Render(scene.Template{Ops: []scene.Op{
+		{Code: scene.OpElem, Arg: "div"},
+		{Code: scene.OpAttr, Key: "gx-name", Arg: "root"},
+		{Code: scene.OpAttr, Key: "width", Arg: "200"},
+		{Code: scene.OpAttr, Key: "height", Arg: "100"},
+		{Code: scene.OpElem, Arg: "span"},
+		{Code: scene.OpAttr, Key: "gx-name", Arg: "label"},
+		{Code: scene.OpChildText, Arg: "Hello GPUI"},
+		{Code: scene.OpClose},
+		{Code: scene.OpClose},
 	}}).Root()
 }
 
