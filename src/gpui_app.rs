@@ -364,6 +364,23 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     if let Some(h) = n.px("height") {
         el = el.h(px(h));
     }
+    // min/max 尺寸约束：GPUI 无便捷 setter，直接写 style().min_size/max_size
+    // （Size<Length>，缺省 Size::auto()）。对齐 CSS/Rust 后端 min/max-width/height。
+    {
+        let st = el.style();
+        if let Some(v) = n.px("min-width") {
+            st.min_size.width = Some(gpui::Length::Definite(px(v).into()));
+        }
+        if let Some(v) = n.px("min-height") {
+            st.min_size.height = Some(gpui::Length::Definite(px(v).into()));
+        }
+        if let Some(v) = n.px("max-width") {
+            st.max_size.width = Some(gpui::Length::Definite(px(v).into()));
+        }
+        if let Some(v) = n.px("max-height") {
+            st.max_size.height = Some(gpui::Length::Definite(px(v).into()));
+        }
+    }
     // flex 布局因子（grow/shrink/basis）：对齐 rust 后端 paint.rs 与 CSS/RN 语义。
     // 此前 GPUI 完全忽略 flex-grow，导致「列表吃掉剩余空间、底栏钉底」等布局
     // 无法生效（曾被迫改用显式 height 绕过）。GPUI 的 Style 默认 grow=0、
@@ -465,11 +482,90 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
             el = el.border(px(bw));
         }
     }
-    if let Some(p) = n.px("padding") {
-        el = el.p(px(p));
+    // padding：1~4 值 CSS 简写 + 逐边 + RN horizontal/vertical，级联顺序对齐
+    // rust 后端 paint.rs（简写 → horizontal/vertical → 逐边最高优先）。此前
+    // GPUI 只认单值 px("padding")，"10 20" 这类多值静默失效。
+    {
+        let mut edges: [f32; 4] = [0.0; 4];
+        if let Some(e) = n.prop("padding").and_then(parse_edges) {
+            edges = e;
+        }
+        if let Some(v) = n.px("padding-horizontal") {
+            edges[1] = v;
+            edges[3] = v;
+        }
+        if let Some(v) = n.px("padding-vertical") {
+            edges[0] = v;
+            edges[2] = v;
+        }
+        for (key, i) in [
+            ("padding-top", 0),
+            ("padding-right", 1),
+            ("padding-bottom", 2),
+            ("padding-left", 3),
+        ] {
+            if let Some(v) = n.px(key) {
+                edges[i] = v;
+            }
+        }
+        // 仅在任一值非 0 时写，避免覆盖 GPUI 默认（无 padding）。
+        if edges.iter().any(|v| *v != 0.0) {
+            let st = el.style();
+            st.padding.top = Some(px(edges[0]).into());
+            st.padding.right = Some(px(edges[1]).into());
+            st.padding.bottom = Some(px(edges[2]).into());
+            st.padding.left = Some(px(edges[3]).into());
+        }
     }
-    if let Some(g) = n.px("gap") {
-        el = el.gap(px(g));
+    // margin：1~4 值 CSS 简写 + 逐边 + RN horizontal/vertical，同上级联顺序。
+    // GPUI 此前完全未读 margin（三端矩阵宣称支持），组件/tran 场景的留白失效。
+    {
+        let mut edges: [f32; 4] = [0.0; 4];
+        if let Some(e) = n.prop("margin").and_then(parse_edges) {
+            edges = e;
+        }
+        if let Some(v) = n.px("margin-horizontal") {
+            edges[1] = v;
+            edges[3] = v;
+        }
+        if let Some(v) = n.px("margin-vertical") {
+            edges[0] = v;
+            edges[2] = v;
+        }
+        for (key, i) in [
+            ("margin-top", 0),
+            ("margin-right", 1),
+            ("margin-bottom", 2),
+            ("margin-left", 3),
+        ] {
+            if let Some(v) = n.px(key) {
+                edges[i] = v;
+            }
+        }
+        if edges.iter().any(|v| *v != 0.0) {
+            let st = el.style();
+            let len = |v: f32| Some(gpui::Length::Definite(px(v).into()));
+            st.margin.top = len(edges[0]);
+            st.margin.right = len(edges[1]);
+            st.margin.bottom = len(edges[2]);
+            st.margin.left = len(edges[3]);
+        }
+    }
+    // gap：简写兜底双轴；column-gap 覆盖横向(width)、row-gap 覆盖纵向(height)，
+    // 对齐 rust paint.rs（CSS 语义，修正旧版拿 column-gap 顶替 gap）。
+    {
+        let base = n.px("gap");
+        let col = n.px("column-gap").or(base);
+        let row = n.px("row-gap").or(base);
+        if col.is_some() || row.is_some() {
+            let st = el.style();
+            if let Some(v) = col {
+                st.gap.width = Some(px(v).into());
+            }
+            if let Some(v) = row {
+                st.gap.height = Some(px(v).into());
+            }
+        }
     }
     // CSS position: absolute（checkbox 勾、Switch 滑块等）：脱离 flex 流，
     // 相对最近 positioned 祖先偏移。taffy 的 Relative 是默认值且即 positioned，
@@ -536,6 +632,16 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         Some("flex-end") => el = el.justify_end(),
         Some("space-between") => el = el.justify_between(),
         _ => {}
+    }
+    // flex-wrap / align-content：多行 flex 布局，对齐 rust paint.rs 的
+    // wrap_of / align_content_of（三端矩阵宣称支持，GPUI 此前未映射）。
+    el = match flex_wrap(n) {
+        gpui::FlexWrap::Wrap => el.flex_wrap(),
+        gpui::FlexWrap::WrapReverse => el.flex_wrap_reverse(),
+        gpui::FlexWrap::NoWrap => el,
+    };
+    if let Some(ac) = align_content_of(n) {
+        el.style().align_content = Some(ac);
     }
     // children：按 z-index 稳定排序后添加（对齐 rust 后端 paint.rs 的
     // sort_by_key z_index：负值垫底、正值置顶、同值保持文档序）。GPUI 没有
@@ -607,6 +713,48 @@ fn flex_direction(n: &SceneNode) -> gpui::FlexDirection {
         Some("column-reverse") => gpui::FlexDirection::ColumnReverse,
         // GoX 默认 column（对齐 CSS/RN 语义）。
         _ => gpui::FlexDirection::Column,
+    }
+}
+
+/// CSS 1~4 值简写解析（padding/margin 通用），对齐 rust 后端 style.rs::parse_edges：
+///   1 值=四边；2 值=上下/左右；3 值=上/左右/下；4 值=上/右/下/左。
+/// 返回 [top, right, bottom, left]；非法或 0 值返回 None。
+fn parse_edges(s: &str) -> Option<[f32; 4]> {
+    let parts: Vec<f32> = s
+        .split_whitespace()
+        .map(|t| t.trim().trim_end_matches("px").trim().parse::<f32>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    match parts.len() {
+        1 => Some([parts[0]; 4]),
+        2 => Some([parts[0], parts[1], parts[0], parts[1]]),
+        3 => Some([parts[0], parts[1], parts[2], parts[1]]),
+        4 => Some([parts[0], parts[1], parts[2], parts[3]]),
+        _ => None,
+    }
+}
+
+/// CSS `flex-wrap` → GPUI FlexWrap，对齐 rust paint.rs::wrap_of。
+fn flex_wrap(n: &SceneNode) -> gpui::FlexWrap {
+    match n.prop("flex-wrap").map(|s| s.trim().to_ascii_lowercase()) {
+        Some(v) if v == "wrap" => gpui::FlexWrap::Wrap,
+        Some(v) if v == "wrap-reverse" => gpui::FlexWrap::WrapReverse,
+        _ => gpui::FlexWrap::NoWrap,
+    }
+}
+
+/// CSS `align-content` → GPUI AlignContent，对齐 rust paint.rs::align_content_of。
+fn align_content_of(n: &SceneNode) -> Option<gpui::AlignContent> {
+    use gpui::AlignContent;
+    match n.prop("align-content").map(|s| s.trim().to_ascii_lowercase()) {
+        Some(v) if v == "center" => Some(AlignContent::Center),
+        Some(v) if v == "flex-start" || v == "start" => Some(AlignContent::FlexStart),
+        Some(v) if v == "flex-end" || v == "end" => Some(AlignContent::FlexEnd),
+        Some(v) if v == "space-between" => Some(AlignContent::SpaceBetween),
+        Some(v) if v == "space-around" => Some(AlignContent::SpaceAround),
+        Some(v) if v == "space-evenly" => Some(AlignContent::SpaceEvenly),
+        Some(v) if v == "stretch" => Some(AlignContent::Stretch),
+        _ => None,
     }
 }
 
@@ -1061,5 +1209,83 @@ mod tests {
         assert!(matches!(placement_anchor("top", "start"), gpui::Anchor::BottomLeft));
         assert!(matches!(placement_anchor("top", "end"), gpui::Anchor::BottomRight));
         assert!(matches!(placement_anchor("top", "center"), gpui::Anchor::BottomCenter));
+    }
+
+    #[test]
+    fn parse_edges_shorthand_1_to_4_values() {
+        // 1~4 值 CSS 简写，对齐 rust style.rs::parse_edges。
+        assert_eq!(parse_edges("10"), Some([10.0, 10.0, 10.0, 10.0]));
+        assert_eq!(parse_edges("10px"), Some([10.0, 10.0, 10.0, 10.0]));
+        assert_eq!(parse_edges("10 20"), Some([10.0, 20.0, 10.0, 20.0]));
+        assert_eq!(parse_edges("10 20 30"), Some([10.0, 20.0, 30.0, 20.0]));
+        assert_eq!(parse_edges("10 20 30 40"), Some([10.0, 20.0, 30.0, 40.0]));
+        assert_eq!(
+            parse_edges(" 1px 2px  3px 4px "),
+            Some([1.0, 2.0, 3.0, 4.0])
+        );
+        // 非法/空/超量返回 None（走缺省）。
+        assert_eq!(parse_edges(""), None);
+        assert_eq!(parse_edges("a b"), None);
+        assert_eq!(parse_edges("1 2 3 4 5"), None);
+    }
+
+    #[test]
+    fn flex_wrap_parses_css_values() {
+        assert!(matches!(flex_wrap(&node(&[])), gpui::FlexWrap::NoWrap));
+        assert!(matches!(
+            flex_wrap(&node(&[("flex-wrap", "wrap")])),
+            gpui::FlexWrap::Wrap
+        ));
+        assert!(matches!(
+            flex_wrap(&node(&[("flex-wrap", "wrap-reverse")])),
+            gpui::FlexWrap::WrapReverse
+        ));
+        assert!(matches!(
+            flex_wrap(&node(&[("flex-wrap", "nowrap")])),
+            gpui::FlexWrap::NoWrap
+        ));
+        // 大小写/空白容错；非法回退 NoWrap。
+        assert!(matches!(
+            flex_wrap(&node(&[("flex-wrap", "  WRAP ")])),
+            gpui::FlexWrap::Wrap
+        ));
+        assert!(matches!(
+            flex_wrap(&node(&[("flex-wrap", "bogus")])),
+            gpui::FlexWrap::NoWrap
+        ));
+    }
+
+    #[test]
+    fn align_content_parses_css_values() {
+        use gpui::AlignContent;
+        assert!(matches!(align_content_of(&node(&[])), None));
+        assert!(matches!(
+            align_content_of(&node(&[("align-content", "center")])),
+            Some(AlignContent::Center)
+        ));
+        assert!(matches!(
+            align_content_of(&node(&[("align-content", "flex-start")])),
+            Some(AlignContent::FlexStart)
+        ));
+        assert!(matches!(
+            align_content_of(&node(&[("align-content", "start")])),
+            Some(AlignContent::FlexStart)
+        ));
+        assert!(matches!(
+            align_content_of(&node(&[("align-content", "space-between")])),
+            Some(AlignContent::SpaceBetween)
+        ));
+        assert!(matches!(
+            align_content_of(&node(&[("align-content", "space-evenly")])),
+            Some(AlignContent::SpaceEvenly)
+        ));
+        assert!(matches!(
+            align_content_of(&node(&[("align-content", "stretch")])),
+            Some(AlignContent::Stretch)
+        ));
+        assert!(matches!(
+            align_content_of(&node(&[("align-content", "bogus")])),
+            None
+        ));
     }
 }
