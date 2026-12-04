@@ -364,6 +364,20 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     if let Some(h) = n.px("height") {
         el = el.h(px(h));
     }
+    // flex 布局因子（grow/shrink/basis）：对齐 rust 后端 paint.rs 与 CSS/RN 语义。
+    // 此前 GPUI 完全忽略 flex-grow，导致「列表吃掉剩余空间、底栏钉底」等布局
+    // 无法生效（曾被迫改用显式 height 绕过）。GPUI 的 Style 默认 grow=0、
+    // shrink=1、basis=auto，与 CSS 一致；这里只在属性出现时覆盖，缺省不动。
+    let flex = parse_flex(n);
+    if let Some(grow) = flex.grow {
+        el = el.flex_grow(grow);
+    }
+    if let Some(shrink) = flex.shrink {
+        el = el.flex_shrink(shrink);
+    }
+    if let Some(basis) = flex.basis {
+        el = el.flex_basis(px(basis));
+    }
     if let Some(bg) = n.prop("bg").or(n.prop("background-color")) {
         // 材质色常为 rgba()/半透明 hex，走 color_rgba（与 rust 后端
         // parse_color_rgba 同语义）；解析失败保持不着色而非灰兜底。
@@ -596,6 +610,73 @@ fn flex_direction(n: &SceneNode) -> gpui::FlexDirection {
     }
 }
 
+/// flex 布局因子。None 表示属性未出现（保留 GPUI 默认 grow=0/shrink=1/basis=auto）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FlexStyle {
+    grow: Option<f32>,
+    shrink: Option<f32>,
+    /// flex-basis 像素值（0 等分值场景关键：basis=auto 时 flex:1 无法等分）。
+    basis: Option<f32>,
+}
+
+/// 解析 flex 相关属性，语义对齐 rust 后端 paint.rs（CSS / React Native Yoga）：
+///   - `flex: none`     → grow=0, shrink=0
+///   - `flex: auto`     → grow=1, shrink=1
+///   - `flex: <n>`      → grow=n, shrink=1, basis=0（Taffy 默认 basis=auto 会按内容
+///                        宽度打底，等分/铺满必须 basis=0）
+///   - `flex: g s [b]`  → grow=g, shrink=s, basis=b（b 可为 px 数值）
+///   - 显式 `flex-grow`/`flex-shrink`/`flex-basis` 覆盖简写值
+/// grow/shrink 均 clamp 到 >=0（GPUI/taffy 要求非负）。非法/缺省忽略。
+fn parse_flex(n: &SceneNode) -> FlexStyle {
+    let mut out = FlexStyle {
+        grow: None,
+        shrink: None,
+        basis: None,
+    };
+    if let Some(raw) = n.prop("flex") {
+        let s = raw.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "none" => {
+                out.grow = Some(0.0);
+                out.shrink = Some(0.0);
+            }
+            "auto" => {
+                out.grow = Some(1.0);
+                out.shrink = Some(1.0);
+            }
+            _ => {
+                let parts: Vec<&str> = s.split_whitespace().collect();
+                if parts.len() == 1 {
+                    if let Ok(num) = parts[0].parse::<f32>() {
+                        out.grow = Some(num.max(0.0));
+                        out.shrink = Some(1.0);
+                        out.basis = Some(0.0);
+                    }
+                } else if parts.len() >= 2 {
+                    if let (Ok(g), Ok(sh)) = (parts[0].parse::<f32>(), parts[1].parse::<f32>()) {
+                        out.grow = Some(g.max(0.0));
+                        out.shrink = Some(sh.max(0.0));
+                    }
+                    if let Some(b) = parts.get(2).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()) {
+                        out.basis = Some(b);
+                    }
+                }
+            }
+        }
+    }
+    // 显式 longhand 覆盖简写。
+    if let Some(v) = n.px("flex-grow") {
+        out.grow = Some(v.max(0.0));
+    }
+    if let Some(v) = n.px("flex-shrink") {
+        out.shrink = Some(v.max(0.0));
+    }
+    if let Some(v) = n.px("flex-basis") {
+        out.basis = Some(v);
+    }
+    out
+}
+
 /// CSS `overflow` → GPUI 两轴 Overflow（对齐 rust 后端 parse_style.overflow）：
 /// hidden→Hidden、scroll/auto→Scroll、clip→Clip、其余（含 visible/缺省）→Visible。
 /// 返回 (x, y)；CSS 单值同时作用于两轴。
@@ -804,6 +885,122 @@ mod tests {
         assert_eq!(
             parse_overflow(&node(&[("overflow", "weird")])),
             (Overflow::Visible, Overflow::Visible)
+        );
+    }
+
+    #[test]
+    fn flex_grow_maps_to_taffy_factor() {
+        // 缺省：不覆盖 GPUI 默认（grow=0/shrink=1/basis=auto）。
+        assert_eq!(
+            parse_flex(&node(&[])),
+            FlexStyle {
+                grow: None,
+                shrink: None,
+                basis: None,
+            }
+        );
+        // flex-grow 单值（含 px 后缀），对齐 rust parse_px + max(0)。
+        assert_eq!(
+            parse_flex(&node(&[("flex-grow", "1")])),
+            FlexStyle {
+                grow: Some(1.0),
+                shrink: None,
+                basis: None,
+            }
+        );
+        assert_eq!(
+            parse_flex(&node(&[("flex-grow", "2.5px")])),
+            FlexStyle {
+                grow: Some(2.5),
+                shrink: None,
+                basis: None,
+            }
+        );
+        // 负值 clamp 到 0；非法值忽略。
+        assert_eq!(
+            parse_flex(&node(&[("flex-grow", "-3")])),
+            FlexStyle {
+                grow: Some(0.0),
+                shrink: None,
+                basis: None,
+            }
+        );
+        assert_eq!(
+            parse_flex(&node(&[("flex-grow", "auto")])),
+            FlexStyle {
+                grow: None,
+                shrink: None,
+                basis: None,
+            }
+        );
+    }
+
+    #[test]
+    fn flex_shorthand_maps_css_rn_semantics() {
+        // flex:1 == grow1/shrink1/basis0（Taffy basis=auto 会按内容宽度打底，必须 0）。
+        assert_eq!(
+            parse_flex(&node(&[("flex", "1")])),
+            FlexStyle {
+                grow: Some(1.0),
+                shrink: Some(1.0),
+                basis: Some(0.0),
+            }
+        );
+        assert_eq!(
+            parse_flex(&node(&[("flex", "2")])),
+            FlexStyle {
+                grow: Some(2.0),
+                shrink: Some(1.0),
+                basis: Some(0.0),
+            }
+        );
+        // flex:none → 不伸不缩；flex:auto → 伸+缩、basis 保持 auto。
+        assert_eq!(
+            parse_flex(&node(&[("flex", "none")])),
+            FlexStyle {
+                grow: Some(0.0),
+                shrink: Some(0.0),
+                basis: None,
+            }
+        );
+        assert_eq!(
+            parse_flex(&node(&[("flex", "auto")])),
+            FlexStyle {
+                grow: Some(1.0),
+                shrink: Some(1.0),
+                basis: None,
+            }
+        );
+        // flex: g s [b] 三值形态。
+        assert_eq!(
+            parse_flex(&node(&[("flex", "1 0 40px")])),
+            FlexStyle {
+                grow: Some(1.0),
+                shrink: Some(0.0),
+                basis: Some(40.0),
+            }
+        );
+        // 大小写/空白容错。
+        assert_eq!(
+            parse_flex(&node(&[("flex", "  NONE ")])),
+            FlexStyle {
+                grow: Some(0.0),
+                shrink: Some(0.0),
+                basis: None,
+            }
+        );
+    }
+
+    #[test]
+    fn flex_longhand_overrides_shorthand() {
+        // 显式 flex-grow/shrink/basis 覆盖 flex 简写（对齐 rust 后端顺序）。
+        assert_eq!(
+            parse_flex(&node(&[("flex", "none"), ("flex-grow", "2"), ("flex-basis", "10px")])),
+            FlexStyle {
+                grow: Some(2.0),
+                shrink: Some(0.0),
+                basis: Some(10.0),
+            }
         );
     }
 
