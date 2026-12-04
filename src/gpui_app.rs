@@ -238,8 +238,9 @@ impl EntityInputHandler for FrameView {
     }
 }
 
-/// 文本样式继承链（对齐 rust 后端 TextInherit 语义）：color / font-size /
-/// font-weight 沿祖先链继承，节点自身 props 覆盖继承值。bg / 布局属性不继承。
+/// 文本样式继承链（对齐 rust 后端 paint.rs::TextInherit 语义）：color /
+/// font-size / font-weight / text-align / white-space / letter-spacing /
+/// line-height 沿祖先链继承，节点自身 props 覆盖继承值。bg / 布局属性不继承。
 #[derive(Clone, Copy)]
 struct TextInherit {
     color: u32,
@@ -249,11 +250,26 @@ struct TextInherit {
     /// 1.618×字号，与 rust 后端（cosmic-text Metrics，1.35×size）差 20%，
     /// 必须显式对齐，否则同一场景 GPUI 端内容整体偏长。
     line_h: f32,
+    /// text-align（CSS 继承）。缺省 Start（等价 left/start）。
+    align: gpui::TextAlign,
+    /// white-space（CSS 继承）。GPUI 只有 Normal/Nowrap 两值；pre/pre-wrap
+    /// 归 Nowrap（不折行），normal/pre-line 归 Normal（与 rust white_space_nowrap 同口径）。
+    ws: gpui::WhiteSpace,
+    /// letter-spacing 字间距（像素，CSS 继承）。None=未设置（GPUI 默认 0）。
+    letter_spacing: Option<f32>,
 }
 
 impl Default for TextInherit {
     fn default() -> Self {
-        TextInherit { color: 0xFFFFFFFF, size: 14.0, weight: None, line_h: 0.0 }
+        TextInherit {
+            color: 0xFFFFFFFF,
+            size: 14.0,
+            weight: None,
+            line_h: 0.0,
+            align: gpui::TextAlign::Start,
+            ws: gpui::WhiteSpace::Normal,
+            letter_spacing: None,
+        }
     }
 }
 
@@ -273,7 +289,61 @@ fn line_height_px(n: &SceneNode, size: f32) -> f32 {
     }
 }
 
+/// CSS `text-align` → GPUI TextAlign，对齐 rust 后端 style.rs::text_align_of：
+/// center→Center，right/end→Right，其余（left/start/justify/缺省）→Start。
+/// 返回 None 表示属性未出现（继承父值）。
+fn text_align_of(n: &SceneNode) -> Option<gpui::TextAlign> {
+    use gpui::TextAlign;
+    match n.prop("text-align").map(|s| s.trim().to_ascii_lowercase()) {
+        Some(v) if v == "center" => Some(TextAlign::Center),
+        Some(v) if v == "right" || v == "end" => Some(TextAlign::Right),
+        Some(v) if v == "left" || v == "start" => Some(TextAlign::Start),
+        // justify 等 GPUI 无对应值：保持 Start（与 rust text_align_of 兜底 0 一致）。
+        _ => None,
+    }
+}
+
+/// CSS `white-space` → GPUI WhiteSpace。GPUI 仅 Normal/Nowrap 两值：
+/// nowrap/pre → Nowrap（不折行），normal/pre-line/pre-wrap → Normal。
+/// 与 rust 后端 white_space_nowrap 口径一致；缺省返回 None（继承父值）。
+fn white_space_of(n: &SceneNode) -> Option<gpui::WhiteSpace> {
+    use gpui::WhiteSpace;
+    match n.prop("white-space").map(|s| s.trim().to_ascii_lowercase()) {
+        Some(v) if v == "nowrap" || v == "pre" => Some(WhiteSpace::Nowrap),
+        Some(v) if v == "normal" || v == "pre-line" || v == "pre-wrap" => Some(WhiteSpace::Normal),
+        _ => None,
+    }
+}
+
+/// CSS `cursor` 关键字 → GPUI CursorStyle，对齐 Skia 后端 glwindow.updateHoverCursor
+/// 与 CSS 标准关键字。GPUI 没有 cursor() 便捷 setter，走 style.mouse_cursor 字段；
+/// div 的 should_insert_hitbox 会检测该字段自动插入命中框，故无需额外 on_hover。
+/// 返回 None 表示未声明 / 不认识（保留系统默认，不插入命中框）。
+fn cursor_style_of(n: &SceneNode) -> Option<gpui::CursorStyle> {
+    use gpui::CursorStyle;
+    let v = n.prop("cursor").map(|s| s.trim().to_ascii_lowercase())?;
+    Some(match v.as_str() {
+        "auto" | "default" | "initial" | "inherit" | "unset" => CursorStyle::Arrow,
+        "text" | "input" | "vertical-text" => CursorStyle::IBeam,
+        "crosshair" => CursorStyle::Crosshair,
+        "pointer" | "hand" => CursorStyle::PointingHand,
+        "grab" => CursorStyle::OpenHand,
+        "grabbing" => CursorStyle::ClosedHand,
+        "ew-resize" | "col-resize" | "e-resize" | "w-resize" => CursorStyle::ResizeLeftRight,
+        "ns-resize" | "row-resize" | "n-resize" | "s-resize" => CursorStyle::ResizeUpDown,
+        "nesw-resize" => CursorStyle::ResizeUpRightDownLeft,
+        "nwse-resize" => CursorStyle::ResizeUpLeftDownRight,
+        "not-allowed" | "no-drop" => CursorStyle::OperationNotAllowed,
+        "alias" | "copy" | "link" | "cell" | "help" | "wait" | "progress" | "move" => {
+            // GPUI 无精确对应，退化为默认箭头（仍插入命中框以体现"声明了 cursor"）。
+            CursorStyle::Arrow
+        }
+        _ => return None,
+    })
+}
+
 /// 自身 props 覆盖继承值，得到向子节点传递的继承样式。
+/// text-align / white-space / letter-spacing 均为 CSS 继承属性（对齐 rust TextInherit::derive）。
 fn inherit_from(n: &SceneNode, inh: TextInherit) -> TextInherit {
     TextInherit {
         color: n
@@ -283,6 +353,9 @@ fn inherit_from(n: &SceneNode, inh: TextInherit) -> TextInherit {
         size: n.px("font-size").unwrap_or(inh.size),
         weight: n.weight_prop().or(inh.weight),
         line_h: line_height_px(n, n.px("font-size").unwrap_or(inh.size)).max(if n.px("line-height").is_none() { inh.line_h } else { 0.0 }),
+        align: text_align_of(n).unwrap_or(inh.align),
+        ws: white_space_of(n).unwrap_or(inh.ws),
+        letter_spacing: n.px("letter-spacing").or(inh.letter_spacing),
     }
 }
 
@@ -320,10 +393,18 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     if n.typ == NodeType::Text {
         let my = inherit_from(n, inh);
         let lh = if my.line_h > 0.0 { my.line_h } else { my.size * 1.35 };
+        // 文本语义三件套：text-align / white-space / letter-spacing（CSS 继承，
+        // 已由 inherit_from 沿祖先链解析 + 自身 props 覆盖）。对齐 rust 后端
+        // paint.rs 的 align_offset / white_space_nowrap / letter_spacing 口径。
         let mut el = div()
             .text_size(px(my.size))
             .line_height(px(lh))
-            .text_color(rgba(my.color));
+            .text_color(rgba(my.color))
+            .text_align(my.align)
+            .whitespace(my.ws);
+        if let Some(ls) = my.letter_spacing {
+            el = el.letter_spacing(px(ls));
+        }
         if let Some(w) = my.weight {
             el = el.font_weight(FontWeight(w));
         }
@@ -380,6 +461,12 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         if let Some(v) = n.px("max-height") {
             st.max_size.height = Some(gpui::Length::Definite(px(v).into()));
         }
+    }
+    // cursor：CSS 光标关键字 → 系统光标。GPUI 无 cursor() setter，走
+    // style.mouse_cursor 字段（div 的 should_insert_hitbox 会据此自动插命中框）。
+    // 对齐 Skia 后端 glwindow.updateHoverCursor / CSS 标准关键字。
+    if let Some(cursor) = cursor_style_of(n) {
+        el.style().mouse_cursor = Some(cursor);
     }
     // flex 布局因子（grow/shrink/basis）：对齐 rust 后端 paint.rs 与 CSS/RN 语义。
     // 此前 GPUI 完全忽略 flex-grow，导致「列表吃掉剩余空间、底栏钉底」等布局
@@ -657,6 +744,13 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     // 回传节点声明的第一个事件（Input 是 onInput，Button 是 onClick），host 翻译
     // 层按名字派发对应 handler。overflow:scroll 也需 id 才能跨帧保留滚动偏移。
     // 注意 .id() 会把 Div 变成 Stateful<Div>（类型变化），所以放在 children 之后收尾。
+    // pointer-events:none：节点自身不作为鼠标目标（仍绘制，后代照常命中，CSS
+    // 命中语义，对齐 rust paint.rs:2033）。此处跳过 on_click 挂载——GPUI 的 hitbox
+    // 由 click 监听器触发插入，不挂即不命中；后代元素各自独立渲染，不受影响。
+    let pe_none = n
+        .prop("pointer-events")
+        .map(|s| s.trim().eq_ignore_ascii_case("none"))
+        .unwrap_or(false);
     let has_events = !n.events.is_empty();
     let mut out: AnyElement = if has_events || overflow_scroll {
         let nid = n.nid;
@@ -666,7 +760,7 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
             .cloned()
             .unwrap_or_else(|| "onClick".to_string());
         let el = el.id(ElementId::Name(SharedString::from(format!("n{}", nid))));
-        if has_events {
+        if has_events && !pe_none {
             el.on_click(cx.listener(move |_this, ev: &ClickEvent, _window, _cx| {
                 // gpui-ce 0.3：ClickEvent 是枚举（Mouse/Keyboard/Touch）。
                 let (x, y) = match ev {
@@ -1287,5 +1381,180 @@ mod tests {
             align_content_of(&node(&[("align-content", "bogus")])),
             None
         ));
+    }
+
+    // ===== P1 文本/交互类：text-align / white-space / letter-spacing / cursor =====
+
+    #[test]
+    fn text_align_maps_css_values() {
+        use gpui::TextAlign;
+        assert!(matches!(text_align_of(&node(&[])), None), "未声明继承父值");
+        assert!(matches!(
+            text_align_of(&node(&[("text-align", "center")])),
+            Some(TextAlign::Center)
+        ));
+        assert!(matches!(
+            text_align_of(&node(&[("text-align", "right")])),
+            Some(TextAlign::Right)
+        ));
+        assert!(
+            matches!(
+                text_align_of(&node(&[("text-align", "end")])),
+                Some(TextAlign::Right)
+            ),
+            "end 与 right 等价（对齐 rust text_align_of）"
+        );
+        assert!(matches!(
+            text_align_of(&node(&[("text-align", "left")])),
+            Some(TextAlign::Start)
+        ));
+        assert!(matches!(
+            text_align_of(&node(&[("text-align", "start")])),
+            Some(TextAlign::Start)
+        ));
+        // 大小写 / 空白容错。
+        assert!(matches!(
+            text_align_of(&node(&[("text-align", "  CENTER ")])),
+            Some(TextAlign::Center)
+        ));
+        // justify GPUI 无对应值 → 不覆盖（继承父值，对齐 rust 兜底 0）。
+        assert!(matches!(
+            text_align_of(&node(&[("text-align", "justify")])),
+            None
+        ));
+    }
+
+    #[test]
+    fn white_space_maps_css_values() {
+        use gpui::WhiteSpace;
+        assert!(matches!(white_space_of(&node(&[])), None));
+        assert!(matches!(
+            white_space_of(&node(&[("white-space", "nowrap")])),
+            Some(WhiteSpace::Nowrap)
+        ));
+        assert!(
+            matches!(
+                white_space_of(&node(&[("white-space", "pre")])),
+                Some(WhiteSpace::Nowrap)
+            ),
+            "pre 归 Nowrap（对齐 rust white_space_nowrap）"
+        );
+        assert!(matches!(
+            white_space_of(&node(&[("white-space", "normal")])),
+            Some(WhiteSpace::Normal)
+        ));
+        assert!(matches!(
+            white_space_of(&node(&[("white-space", "pre-wrap")])),
+            Some(WhiteSpace::Normal)
+        ));
+        assert!(matches!(
+            white_space_of(&node(&[("white-space", "  NOWRAP ")])),
+            Some(WhiteSpace::Nowrap)
+        ));
+        assert!(matches!(
+            white_space_of(&node(&[("white-space", "bogus")])),
+            None
+        ));
+    }
+
+    #[test]
+    fn cursor_maps_css_keywords() {
+        use gpui::CursorStyle;
+        assert!(
+            matches!(cursor_style_of(&node(&[])), None),
+            "未声明保留系统默认"
+        );
+        assert!(matches!(
+            cursor_style_of(&node(&[("cursor", "pointer")])),
+            Some(CursorStyle::PointingHand)
+        ));
+        assert!(
+            matches!(
+                cursor_style_of(&node(&[("cursor", "hand")])),
+                Some(CursorStyle::PointingHand)
+            ),
+            "hand 别名"
+        );
+        assert!(matches!(
+            cursor_style_of(&node(&[("cursor", "text")])),
+            Some(CursorStyle::IBeam)
+        ));
+        assert!(matches!(
+            cursor_style_of(&node(&[("cursor", "crosshair")])),
+            Some(CursorStyle::Crosshair)
+        ));
+        assert!(matches!(
+            cursor_style_of(&node(&[("cursor", "grab")])),
+            Some(CursorStyle::OpenHand)
+        ));
+        assert!(matches!(
+            cursor_style_of(&node(&[("cursor", "grabbing")])),
+            Some(CursorStyle::ClosedHand)
+        ));
+        assert!(matches!(
+            cursor_style_of(&node(&[("cursor", "ew-resize")])),
+            Some(CursorStyle::ResizeLeftRight)
+        ));
+        assert!(matches!(
+            cursor_style_of(&node(&[("cursor", "ns-resize")])),
+            Some(CursorStyle::ResizeUpDown)
+        ));
+        assert!(matches!(
+            cursor_style_of(&node(&[("cursor", "not-allowed")])),
+            Some(CursorStyle::OperationNotAllowed)
+        ));
+        assert!(matches!(
+            cursor_style_of(&node(&[("cursor", "default")])),
+            Some(CursorStyle::Arrow)
+        ));
+        assert!(matches!(
+            cursor_style_of(&node(&[("cursor", "  POINTER ")])),
+            Some(CursorStyle::PointingHand)
+        ));
+        assert!(matches!(
+            cursor_style_of(&node(&[("cursor", "bogus")])),
+            None
+        ));
+    }
+
+    #[test]
+    fn text_inherit_overrides_and_inherits() {
+        // 自身 props 覆盖继承值。
+        let parent = TextInherit::default();
+        let child = inherit_from(
+            &node(&[("text-align", "center"), ("letter-spacing", "2.5px")]),
+            parent,
+        );
+        assert!(matches!(child.align, gpui::TextAlign::Center));
+        assert_eq!(
+            child.letter_spacing,
+            Some(2.5),
+            "letter-spacing 纯数值/px 解析"
+        );
+        // 未声明则该字段继承父值。
+        let grandchild = inherit_from(&node(&[]), child);
+        assert!(
+            matches!(grandchild.align, gpui::TextAlign::Center),
+            "text-align 继承"
+        );
+        assert_eq!(grandchild.letter_spacing, Some(2.5), "letter-spacing 继承");
+        // 单独覆盖某一字段不影响其余继承字段。
+        let overriding = inherit_from(&node(&[("text-align", "right")]), child);
+        assert!(matches!(overriding.align, gpui::TextAlign::Right));
+        assert_eq!(overriding.letter_spacing, Some(2.5));
+        // 纯数值 letter-spacing（无 px 后缀）。
+        let numeric = inherit_from(&node(&[("letter-spacing", "1")]), parent);
+        assert_eq!(numeric.letter_spacing, Some(1.0));
+    }
+
+    #[test]
+    fn white_space_inherits_when_undeclared() {
+        let parent = inherit_from(&node(&[("white-space", "nowrap")]), TextInherit::default());
+        assert!(matches!(parent.ws, gpui::WhiteSpace::Nowrap));
+        let child = inherit_from(&node(&[]), parent);
+        assert!(
+            matches!(child.ws, gpui::WhiteSpace::Nowrap),
+            "white-space 继承"
+        );
     }
 }
