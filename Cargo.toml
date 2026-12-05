@@ -28,6 +28,14 @@ libc = "0.2"
 # 清晰错误）；需要带符号诊断时临时去掉此行。
 strip = "symbols"
 
+# thin LTO 跨 crate 内联 + 单 codegen unit：冷启动实测收益（交替 A/B，5 轮中位数）：
+#   cdylib 体积 32MB → 27MB（-14%）；冷启动到首帧 1065ms → 972ms（-8.7%，5/6 轮更快）；
+#   收益落在 dlopen/冷缺页阶段（"窗口可见"之前），热启动无显著变化（.so 已在页缓存）。
+# 不用 fat LTO：编译耗时陡增、收益递减。不用 panic="abort"：会破坏 lib.rs 里保护
+# FFI 边界的 catch_unwind（窗口初始化失败本应转成清晰错误，而非 abort 宿主进程）。
+lto = "thin"
+codegen-units = 1
+
 [profile.dev.package."*"]
 # GPUI 依赖树庞大，依赖整体 O0 编译过慢：依赖用 O2、本地代码保持快速迭代。
 opt-level = 2
