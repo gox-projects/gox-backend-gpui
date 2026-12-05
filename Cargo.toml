@@ -20,6 +20,14 @@ futures = "0.3"
 x11 = { version = "2.21", features = ["xlib"] }
 libc = "0.2"
 
+[profile.release]
+# 减小分发体积：cdylib 默认保留 symtab（~10MB / 占 .so 的 24%），strip 后
+# 42MB → 32MB。注意 symtab 不在 ELF 的 PT_LOAD 段，dlopen 不会映射它，因此
+# 这对运行时/冷启动耗时基本无影响（实测 wall 与 major_faults 无差别），仅
+# 减小下载与磁盘占用。崩溃栈回溯不依赖它（GPUI 初始化已 catch_unwind 转成
+# 清晰错误）；需要带符号诊断时临时去掉此行。
+strip = "symbols"
+
 [profile.dev.package."*"]
 # GPUI 依赖树庞大，依赖整体 O0 编译过慢：依赖用 O2、本地代码保持快速迭代。
 opt-level = 2
