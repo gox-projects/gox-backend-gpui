@@ -1,0 +1,6 @@
+# 官方 gpui 0.3.0 用到 str::trim_prefix 与 std::mem::DropGuard，
+# 二者在 Rust 1.100 稳定；低于此版本无法编译官方 gpui 0.3.0。
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

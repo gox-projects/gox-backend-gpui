@@ -9,14 +9,14 @@ license = "MIT"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# GPUI-CE 生态（crates.io 上 `gpui` 0.2.x 是另一条 fork 线，勿混用）。
-# gpui-ce 的 lib 名即 gpui，代码里 use gpui::* 直接可用。
-gpui-ce = { version = "0.3.0" }
-gpui_ce_platform = { version = "0.3.0", features = ["font-kit", "x11", "wayland"] }
+# 官方 GPUI（zed-industries/gpui，crates.io `gpui`）。0.3.0 起官方独立发布，
+# lib 名即 gpui，代码里 use gpui::* 直接可用；平台层拆到 gpui_platform。
+gpui = { version = "0.3.0" }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "x11", "wayland"] }
 serde_json = "1"
 futures = "0.3"
 # native-window 像素回读：X11 XGetImage 抓真实窗口像素（非 GPU framebuffer readback）。
-# x11 crate 已由 gpui_ce_platform(x11 feature) 间接引入，此处显式声明以锁定 API。
+# x11 crate 已由 gpui_platform(x11 feature) 间接引入，此处显式声明以锁定 API。
 x11 = { version = "2.21", features = ["xlib"] }
 libc = "0.2"
 
@@ -40,7 +40,7 @@ codegen-units = 1
 # GPUI 依赖树庞大，依赖整体 O0 编译过慢：依赖用 O2、本地代码保持快速迭代。
 opt-level = 2
 
-[patch.crates-io]
-gpui_ce_parley = { path = "third_party/gpui_ce_parley-patched" }
-# GoX 对齐补丁：测量尺寸/行高保持浮点（见 third_party/gpui_ce-patched 内注释）。
-gpui-ce = { path = "third_party/gpui_ce-patched" }
+# 全部走官方 crates.io，无 vendor patch。
+# 注：官方 gpui 0.3.0 用到 str::trim_prefix / mem::DropGuard，二者在 Rust 1.100 已稳定，
+# 故需 stable >= 1.100（见 rust-toolchain.toml）。官方 README 建议的传递依赖补丁
+# （Linux calloop / khronos-egl）按需在 [patch.crates-io] 追加。

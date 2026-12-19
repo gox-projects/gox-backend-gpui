@@ -16,7 +16,7 @@ use gpui::{
     AppContext, AsyncApp, Bounds, ClickEvent, Context, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, FontWeight, InteractiveElement, IntoElement,
     Overflow, ParentElement, Pixels, Point, Render, SharedString, Size, StatefulInteractiveElement,
-    Styled, TitlebarOptions, UTF16Selection, Window, WindowBounds, WindowOptions,
+    Styled, TaskExt, TitlebarOptions, UTF16Selection, Window, WindowBounds, WindowOptions,
 };
 
 /// 应用线程消息。
@@ -169,7 +169,7 @@ impl EntityInputHandler for FrameView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let end = gpui::utf8_to_utf16_offset(&self.ime_text, self.ime_text.len());
+        let end = crate::events::utf8_to_utf16_offset(&self.ime_text, self.ime_text.len());
         Some(UTF16Selection { range: end..end, reversed: false })
     }
 
@@ -266,7 +266,7 @@ impl Default for TextInherit {
             size: 14.0,
             weight: None,
             line_h: 0.0,
-            align: gpui::TextAlign::Start,
+            align: gpui::TextAlign::Left,
             ws: gpui::WhiteSpace::Normal,
             letter_spacing: None,
         }
@@ -297,7 +297,7 @@ fn text_align_of(n: &SceneNode) -> Option<gpui::TextAlign> {
     match n.prop("text-align").map(|s| s.trim().to_ascii_lowercase()) {
         Some(v) if v == "center" => Some(TextAlign::Center),
         Some(v) if v == "right" || v == "end" => Some(TextAlign::Right),
-        Some(v) if v == "left" || v == "start" => Some(TextAlign::Start),
+        Some(v) if v == "left" || v == "start" => Some(TextAlign::Left),
         // justify 等 GPUI 无对应值：保持 Start（与 rust text_align_of 兜底 0 一致）。
         _ => None,
     }
@@ -384,7 +384,10 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     // Fragment：透明包装，理论上已被 flat_children 展开；直接递归兜底。
     if n.typ == NodeType::Fragment {
         let my = inherit_from(n, inh);
-        let mut wrapper = div().flex().flex_direction(flex_direction(n));
+        // 官方 gpui 0.3.0 无 flex_direction(value) setter（只有 flex_col/flex_row 便捷方法），
+        // 动态方向直接写 style().flex_direction。
+        let mut wrapper = div().flex();
+        wrapper.style().flex_direction = Some(flex_direction(n));
         for c in flat_children(n) {
             wrapper = wrapper.child(render_node(c, my, cx));
         }
@@ -396,15 +399,18 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         // 文本语义三件套：text-align / white-space / letter-spacing（CSS 继承，
         // 已由 inherit_from 沿祖先链解析 + 自身 props 覆盖）。对齐 rust 后端
         // paint.rs 的 align_offset / white_space_nowrap / letter_spacing 口径。
+        // 官方 gpui 0.3.0 无 whitespace(value) setter（只有 whitespace_normal/nowrap
+        // 便捷方法）；文本样式收进 style().text 子结构，动态值直接写 text.white_space。
         let mut el = div()
             .text_size(px(my.size))
             .line_height(px(lh))
             .text_color(rgba(my.color))
-            .text_align(my.align)
-            .whitespace(my.ws);
-        if let Some(ls) = my.letter_spacing {
-            el = el.letter_spacing(px(ls));
-        }
+            .text_align(my.align);
+        el.style().text.white_space = Some(my.ws);
+        // letter-spacing：官方 gpui 0.3.0 完全移除了字间距字段（CE 版有），
+        // 无法原生映射。继承链仍照常解析（见 inherit_from），但渲染层暂不应用。
+        // 若后续官方补回该能力，在此按 px(ls) 落回即可。
+        let _ = my.letter_spacing;
         if let Some(w) = my.weight {
             el = el.font_weight(FontWeight(w));
         }
@@ -438,7 +444,8 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         .h(px(ch))
         .into_any_element();
     }
-    let mut el = div().flex().flex_direction(flex_direction(n));
+    let mut el = div().flex();
+    el.style().flex_direction = Some(flex_direction(n));
     if let Some(w) = n.px("width") {
         el = el.w(px(w));
     }
@@ -762,7 +769,7 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         let el = el.id(ElementId::Name(SharedString::from(format!("n{}", nid))));
         if has_events && !pe_none {
             el.on_click(cx.listener(move |_this, ev: &ClickEvent, _window, _cx| {
-                // gpui-ce 0.3：ClickEvent 是枚举（Mouse/Keyboard/Touch）。
+                // 官方 gpui 0.3.0：ClickEvent 是枚举（Mouse/Keyboard/Touch）。
                 let (x, y) = match ev {
                     ClickEvent::Mouse(m) => {
                         (f32::from(m.up.position.x), f32::from(m.up.position.y))
@@ -1011,11 +1018,14 @@ pub fn run_app(title: String, size: Size<f32>, rx: mpsc::UnboundedReceiver<Frame
 }
 
 fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver<FrameMsg>) {
-    gpui_ce_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         let mirror = cx.new(|_| Mirror::default());
         let bounds = Bounds::centered(None, Size::new(px(size.width), px(size.height)), cx);
-        let _window = cx
-            .open_window(
+        // 官方 gpui 0.3.0 open_window 返回 Task<Result<WindowHandle>>（CE 版同步返回），
+        // build 闭包要求 'static：先 clone 一份 mirror 交给闭包，原件留给下方 spawn 投帧。
+        // 按官方范式 detach_and_log_err：窗口创建失败记录日志而非 panic（FFI 边界安全）。
+        let view_mirror = mirror.clone();
+        cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions {
@@ -1024,9 +1034,9 @@ fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver
                     }),
                     ..Default::default()
                 },
-                |window, cx| {
+                move |window, cx| {
                     let view = cx.new(|cx| FrameView {
-                        mirror: mirror.clone(),
+                        mirror: view_mirror.clone(),
                         _resize_sub: None,
                         focus_handle: cx.focus_handle(),
                         ime_text: String::new(),
@@ -1057,7 +1067,7 @@ fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver
                     view
                 },
             )
-            .expect("open window");
+            .detach_and_log_err(cx);
 
         cx.spawn(async move |cx: &mut AsyncApp| {
             while let Some(msg) = rx.next().await {
@@ -1406,11 +1416,11 @@ mod tests {
         );
         assert!(matches!(
             text_align_of(&node(&[("text-align", "left")])),
-            Some(TextAlign::Start)
+            Some(TextAlign::Left)
         ));
         assert!(matches!(
             text_align_of(&node(&[("text-align", "start")])),
-            Some(TextAlign::Start)
+            Some(TextAlign::Left)
         ));
         // 大小写 / 空白容错。
         assert!(matches!(

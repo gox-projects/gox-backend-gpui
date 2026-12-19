@@ -1,4 +1,4 @@
-//! GoX GPUI 后端：用 Zed 的 GPUI（社区版 GPUI-CE）渲染 GoX 的增量 GRX 帧。
+//! GoX GPUI 后端：用 Zed 官方 GPUI（crates.io `gpui` 0.3.0）渲染 GoX 的增量 GRX 帧。
 //!
 //! 与 gox-backend（wgpu）/ skia 后端并列的第三种 GPU 后端。增量模式契合点：
 //! Host 侧协议（C ABI + GRX 帧）不变，后端把镜像树作为 GPUI Entity，

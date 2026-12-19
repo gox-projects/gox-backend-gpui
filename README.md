@@ -1,7 +1,12 @@
 # gox-backend-gpui
 
-用 [GPUI](https://gpui-ce.github.io/)（Zed 编辑器的 GPU 加速 UI 框架，社区版
-GPUI-CE）实现的三种 GoX GPU 后端之一，与 gox-backend（wgpu）、skia 并列。
+用 [GPUI](https://gpui.rs/)（Zed 官方开源、crates.io `gpui` 0.3.0）实现的三种
+GoX GPU 后端之一，与 gox-backend（wgpu）、skia 并列。
+
+> **依赖来源**：本后端使用 **Zed 官方** 的 [`zed-industries/gpui`](https://github.com/zed-industries/gpui)，
+> 全部走 crates.io，不再 vendor 社区版 GPUI-CE、也不打布局补丁。官方 gpui 0.3.0
+> 用到 `str::trim_prefix` / `std::mem::DropGuard`（Rust 1.100 起稳定），故需
+> **stable Rust ≥ 1.100**（见 `rust-toolchain.toml`）。
 
 ## 为什么增量模式很适合 GPUI
 

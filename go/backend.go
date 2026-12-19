@@ -7,7 +7,7 @@ import (
 	app "github.com/robertpanvip/gox-core/runtime/app"
 )
 
-// Backend 实现 app.Backend 接口：GPUI（Zed 社区版 gpui-ce）渲染后端。
+// Backend 实现 app.Backend 接口：GPUI（Zed 官方 gpui）渲染后端。
 //
 // 装配形态与 rustbackend 完全一致：
 //
@@ -49,7 +49,7 @@ func (Backend) Describe() app.BackendInfo {
 		Name:     "gpui",
 		Version:  Version(),
 		Protocol: "GRX3",
-		Renderer: "gpui-ce 0.3 (Taffy + cosmic-text + wgpu)",
+		Renderer: "gpui 0.3 (official, Taffy + cosmic-text + wgpu)",
 	}
 }
 

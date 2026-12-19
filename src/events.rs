@@ -55,6 +55,17 @@ pub fn fire_event(kind: &str, node_id: &str, event: &str, x: f32, y: f32) {
     fire_event_full(kind, node_id, event, "", x, y, "", 0.0, 0.0);
 }
 
+/// UTF-8 字节偏移 → UTF-16 code unit 偏移。
+/// 官方 gpui 0.3.0 未导出该函数（GPUI-CE 有），故在此内联等价实现，供
+/// EntityInputHandler::selected_text_range 回读 IME 文本长度使用。
+/// 超出末尾的偏移返回文本 UTF-16 全长；落在字符中部按 "该字符之前" 计。
+pub fn utf8_to_utf16_offset(text: &str, utf8_offset: usize) -> usize {
+    text.char_indices()
+        .take_while(|(offset, _)| *offset < utf8_offset)
+        .map(|(_, character)| character.len_utf16())
+        .sum()
+}
+
 /// GPUI Keystroke.key → winit Debug 风格名（对齐 rust 后端 key_name 口径，
 /// Go 翻译层按这些名字消费方向键/导航键；字符键原样透传）。
 pub fn key_name(gpui_key: &str) -> String {
@@ -146,6 +157,18 @@ mod tests {
         assert_eq!(v["x"], 12.5);
         assert_eq!(v["y"], 8.0);
         assert_eq!(v["mods"], "");
+    }
+
+    #[test]
+    fn utf8_to_utf16_offset_handles_multibyte() {
+        // ASCII 一一对应；emoji 4 字节 = 2 code unit；中文 3 字节 = 1 code unit。
+        assert_eq!(utf8_to_utf16_offset("ABC", 3), 3);
+        // "A😀B"：UTF-8 长 6，UTF-16 长 4（A=1 + 😀=2 + B=1）。
+        assert_eq!(utf8_to_utf16_offset("A😀B", 6), 4); // 整串 UTF-16 长度
+        assert_eq!(utf8_to_utf16_offset("A😀B", 1), 1); // 落在 emoji 之前
+        assert_eq!(utf8_to_utf16_offset("A😀B", 2), 3); // 偏移落在 emoji 内部，计到该字符结束（A+😀=1+2）
+        assert_eq!(utf8_to_utf16_offset("中文", 6), 2);
+        assert_eq!(utf8_to_utf16_offset("A😀B", 100), 4); // 超出末尾返回全长
     }
 
     #[test]

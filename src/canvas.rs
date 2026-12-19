@@ -5,7 +5,42 @@
 //! paint_quad 逐条绘制：rect（fill+stroke）、circle（四点贝塞尔圆）、line、
 //! path（SVG path 子集 M/L/H/V/C/Q/Z + 相对命令）。
 
-use gpui::{point, px, rgba, BoxShadow, PaintQuad, PathBuilder, Pixels, Point, Window};
+use gpui::{point, px, rgba, BoxShadow, PathBuilder, Pixels, Point, Window};
+
+/// 解析几何包围盒（f32 像素坐标）。官方 gpui 0.3.0 的 Path 移除了公开 bounds，
+/// 故在解析期自行记录控制点/端点范围，供几何回归测试断言（业务绘制忽略）。
+#[derive(Debug, Default, Clone, Copy)]
+struct BBox {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+impl BBox {
+    fn new() -> Self {
+        Self {
+            min_x: f32::MAX,
+            min_y: f32::MAX,
+            max_x: f32::MIN,
+            max_y: f32::MIN,
+        }
+    }
+    fn pt(&mut self, p: Point<Pixels>) {
+        let x = f32::from(p.x);
+        let y = f32::from(p.y);
+        self.min_x = self.min_x.min(x);
+        self.min_y = self.min_y.min(y);
+        self.max_x = self.max_x.max(x);
+        self.max_y = self.max_y.max(y);
+    }
+    fn width(&self) -> f32 {
+        self.max_x - self.min_x
+    }
+    fn height(&self) -> f32 {
+        self.max_y - self.min_y
+    }
+}
 
 /// 一条矢量指令（字段与 Go 端 canvas.Op 的 JSON tag 一致）。
 #[derive(Debug, Default, Clone)]
@@ -160,7 +195,8 @@ pub fn parse_box_shadow(s: &str) -> Option<BoxShadow> {
     let blur = *nums.get(2).unwrap_or(&0.0);
     let spread = *nums.get(3).unwrap_or(&0.0);
     Some(
-        BoxShadow::new(px(ox), px(oy), rgba(c))
+        // 官方 gpui 0.3.0 BoxShadow::new 收 Hsla（CE 版收 Rgba），需 .into() 转换。
+        BoxShadow::new(px(ox), px(oy), rgba(c).into())
             .blur_radius(px(blur))
             .spread_radius(px(spread)),
     )
@@ -182,7 +218,7 @@ pub fn paint_ops(window: &mut Window, origin: Point<Pixels>, ops: &[CanvasOp]) {
 /// 圆角矩形路径（四段 quad 近似角，与 rust 端 round_rect 同几何）。
 /// builder_style 指定 Fill 或 Stroke（stroke 路径必须用 Stroke 风格构建，
 /// 否则 GPUI 会按填充语义画出实心块）。
-fn round_rect_path(origin: Point<Pixels>, op: &CanvasOp, pb: &mut PathBuilder) -> bool {
+fn round_rect_path(origin: Point<Pixels>, op: &CanvasOp, pb: &mut PathBuilder, bbox: Option<&mut BBox>) -> bool {
     if op.w <= 0.0 || op.h <= 0.0 {
         return false;
     }
@@ -191,6 +227,12 @@ fn round_rect_path(origin: Point<Pixels>, op: &CanvasOp, pb: &mut PathBuilder) -
     let w = px(op.w);
     let h = px(op.h);
     let r = px(op.radius.min(op.w / 2.0).min(op.h / 2.0));
+    if let Some(b) = bbox {
+        // 记录矩形的四个角（含圆角控制点，范围一致）。
+        for p in [point(x, y), point(x + w, y), point(x + w, y + h), point(x, y + h)] {
+            b.pt(p);
+        }
+    }
     if r > px(0.0) {
         pb.move_to(point(x + r, y));
         pb.line_to(point(x + w - r, y));
@@ -212,7 +254,7 @@ fn round_rect_path(origin: Point<Pixels>, op: &CanvasOp, pb: &mut PathBuilder) -
 }
 
 /// 圆路径（四点三次贝塞尔，k=0.5522847498，与 rust 端 paint_circle 同几何）。
-fn circle_path(origin: Point<Pixels>, op: &CanvasOp, pb: &mut PathBuilder) -> bool {
+fn circle_path(origin: Point<Pixels>, op: &CanvasOp, pb: &mut PathBuilder, bbox: Option<&mut BBox>) -> bool {
     if op.r <= 0.0 {
         return false;
     }
@@ -220,6 +262,12 @@ fn circle_path(origin: Point<Pixels>, op: &CanvasOp, pb: &mut PathBuilder) -> bo
     let cy = origin.y + px(op.cy);
     let r = px(op.r);
     let k = r * 0.5522847498;
+    if let Some(b) = bbox {
+        // 圆的控制点都在 [cx-r, cx+r] × [cy-r, cy+r] 内，记录水平/垂直极点。
+        for p in [point(cx - r, cy), point(cx + r, cy), point(cx, cy - r), point(cx, cy + r)] {
+            b.pt(p);
+        }
+    }
     pb.move_to(point(cx + r, cy));
     pb.cubic_bezier_to(point(cx, cy + r), point(cx + r, cy + k), point(cx + k, cy + r));
     pb.cubic_bezier_to(point(cx - r, cy), point(cx - k, cy + r), point(cx - r, cy + k));
@@ -235,12 +283,15 @@ fn paint_rect(window: &mut Window, origin: Point<Pixels>, op: &CanvasOp) {
     if !has_stroke {
         if let Some(c) = color_rgba(&op.fill) {
             let rad = op.radius.min(op.w / 2.0).min(op.h / 2.0);
+            // 官方 gpui 0.3.0 无 PaintQuad::new，改用 gpui::fill + 链式 corner_radii。
             window.paint_quad(
-                PaintQuad::new(gpui::Bounds {
-                    origin: point(origin.x + px(op.x), origin.y + px(op.y)),
-                    size: gpui::Size::new(px(op.w), px(op.h)),
-                })
-                .background(rgba(c))
+                gpui::fill(
+                    gpui::Bounds {
+                        origin: point(origin.x + px(op.x), origin.y + px(op.y)),
+                        size: gpui::Size::new(px(op.w), px(op.h)),
+                    },
+                    rgba(c),
+                )
                 .corner_radii(rad),
             );
             return;
@@ -248,25 +299,25 @@ fn paint_rect(window: &mut Window, origin: Point<Pixels>, op: &CanvasOp) {
     }
     if let Some(c) = color_rgba(&op.fill) {
         let mut pb = PathBuilder::fill();
-        if round_rect_path(origin, op, &mut pb) {
+        if round_rect_path(origin, op, &mut pb, None) {
             if let Ok(path) = pb.build() {
                 window.paint_path(path, rgba(c));
             }
         }
     }
-    stroke_op(window, origin, op, |pb| round_rect_path(origin, op, pb));
+    stroke_op(window, origin, op, |pb| round_rect_path(origin, op, pb, None));
 }
 
 fn paint_circle(window: &mut Window, origin: Point<Pixels>, op: &CanvasOp) {
     if let Some(c) = color_rgba(&op.fill) {
         let mut pb = PathBuilder::fill();
-        if circle_path(origin, op, &mut pb) {
+        if circle_path(origin, op, &mut pb, None) {
             if let Ok(path) = pb.build() {
                 window.paint_path(path, rgba(c));
             }
         }
     }
-    stroke_op(window, origin, op, |pb| circle_path(origin, op, pb));
+    stroke_op(window, origin, op, |pb| circle_path(origin, op, pb, None));
 }
 
 /// 通用 stroke 绘制：用 Stroke 风格 builder 重建路径再上色。
@@ -314,21 +365,30 @@ fn paint_path(window: &mut Window, origin: Point<Pixels>, op: &CanvasOp) {
     }
     if let Some(c) = color_rgba(&op.fill) {
         let mut pb = PathBuilder::fill();
-        if parse_svg_path(&op.d, origin, &mut pb) {
+        if parse_svg_path(&op.d, origin, &mut pb, None) {
             if let Ok(path) = pb.build() {
                 window.paint_path(path, rgba(c));
             }
         }
     }
-    stroke_op(window, origin, op, |pb| parse_svg_path(&op.d, origin, pb));
+    stroke_op(window, origin, op, |pb| parse_svg_path(&op.d, origin, pb, None));
 }
 
 /// SVG path 子集解析：M/L/H/V/C/Q/Z + 相对 m/l/h/v/c/q/z（"M0 0" 紧凑写法
 /// 允许；同一命令后跟多组参数按隐式重复处理，与 SVG 规范一致）。
 /// 坐标相对 origin（canvas 节点左上角）加偏移。
-fn parse_svg_path(d: &str, origin: Point<Pixels>, pb: &mut PathBuilder) -> bool {
+fn parse_svg_path(d: &str, origin: Point<Pixels>, pb: &mut PathBuilder, bbox: Option<&mut BBox>) -> bool {
+    use std::cell::RefCell;
     let to_px = |v: f32| px(v);
-    let pt = |x: f32, y: f32| point(origin.x + to_px(x), origin.y + to_px(y));
+    // pt 闭包被多次调用且需可变写 bbox，用 RefCell  Interior 可变借用。
+    let bbox = RefCell::new(bbox);
+    let pt = |x: f32, y: f32| {
+        let p = point(origin.x + to_px(x), origin.y + to_px(y));
+        if let Some(b) = bbox.borrow_mut().as_deref_mut() {
+            b.pt(p);
+        }
+        p
+    };
     let mut cur = (0.0f32, 0.0f32);
     let mut start = (0.0f32, 0.0f32);
     // pen_down 只表示"当前有开放子路径"；drew_any 记录整条 path 是否画过
@@ -513,10 +573,10 @@ mod tests {
         let d = "M11 1.8333334 L11 4.5833335 M11 17.416668 L11 20.166668 M3.85 3.85 L5.866667 5.866667 M16.133333 16.133333 L18.15 18.15 M1.8333334 11 L4.5833335 11 M17.416668 11 L20.166668 11 M3.85 18.15 L5.866667 16.133333 M16.133333 5.866667 L18.15 3.85";
         let o = Point::new(px(0.0), px(0.0));
         let mut pb = PathBuilder::stroke(px(1.65));
-        assert!(parse_svg_path(d, o, &mut pb));
-        let path = pb.build().unwrap();
-        println!("gear stroke bounds: {:?}", path.bounds);
-        assert!(f32::from(path.bounds.size.width) > 17.0, "stroke 宽度应约 19.8, got {}", f32::from(path.bounds.size.width));
+        let mut bb = BBox::new();
+        assert!(parse_svg_path(d, o, &mut pb, Some(&mut bb)));
+        println!("gear stroke bounds: {:?}", bb);
+        assert!(bb.width() > 17.0, "stroke 宽度应约 19.8, got {}", bb.width());
     }
 
     #[test]
@@ -524,10 +584,10 @@ mod tests {
         let d = "M16.5 7.3333335 C16.5 4.2957673 14.037566 1.8333334 11 1.8333334 C7.9624343 1.8333334 5.5 4.2957673 5.5 7.3333335 C5.5 13.75 2.75 15.583334 2.75 15.583334 L19.25 15.583334 C19.25 15.583334 16.5 13.75 16.5 7.3333335 Z M9.166667 18.333334 C9.166667 19.345856 9.987478 20.166668 11 20.166668 C12.012523 20.166668 12.833334 19.345856 12.833334 18.333334";
         let o = Point::new(px(0.0), px(0.0));
         let mut pb = PathBuilder::stroke(px(1.65));
-        assert!(parse_svg_path(d, o, &mut pb));
-        let path = pb.build().unwrap();
-        println!("bell stroke bounds: {:?}", path.bounds);
-        assert!(f32::from(path.bounds.size.height) > 17.0, "bell stroke 高度应约 19.8, got {}", f32::from(path.bounds.size.height));
+        let mut bb = BBox::new();
+        assert!(parse_svg_path(d, o, &mut pb, Some(&mut bb)));
+        println!("bell stroke bounds: {:?}", bb);
+        assert!(bb.height() > 17.0, "bell stroke 高度应约 19.8, got {}", bb.height());
     }
 
     #[test]
@@ -535,9 +595,9 @@ mod tests {
         let d = "M2.75 9.625 L11 2.75 L19.25 9.625 M5.041667 8.25 L5.041667 18.333334 L16.958334 18.333334 L16.958334 8.25 M9.166667 18.333334 L9.166667 12.833334 L12.833334 12.833334 L12.833334 18.333334";
         let o = Point::new(px(0.0), px(0.0));
         let mut pb = PathBuilder::fill();
-        assert!(parse_svg_path(d, o, &mut pb));
-        let path = pb.build().unwrap();
-        println!("house fill bounds: {:?}", path.bounds);
+        let mut bb = BBox::new();
+        assert!(parse_svg_path(d, o, &mut pb, Some(&mut bb)));
+        println!("house fill bounds: {:?}", bb);
     }
 
     #[test]
@@ -545,9 +605,9 @@ mod tests {
         let d = "M16.5 7.3333335 C16.5 4.2957673 14.037566 1.8333334 11 1.8333334 C7.9624343 1.8333334 5.5 4.2957673 5.5 7.3333335 C5.5 13.75 2.75 15.583334 2.75 15.583334 L19.25 15.583334 C19.25 15.583334 16.5 13.75 16.5 7.3333335 Z M9.166667 18.333334 C9.166667 19.345856 9.987478 20.166668 11 20.166668 C12.012523 20.166668 12.833334 19.345856 12.833334 18.333334";
         let o = Point::new(px(0.0), px(0.0));
         let mut pb = PathBuilder::fill();
-        assert!(parse_svg_path(d, o, &mut pb));
-        let path = pb.build().unwrap();
-        println!("bell fill bounds: {:?}", path.bounds);
+        let mut bb = BBox::new();
+        assert!(parse_svg_path(d, o, &mut pb, Some(&mut bb)));
+        println!("bell fill bounds: {:?}", bb);
     }
 
     #[test]
@@ -555,11 +615,11 @@ mod tests {
         let o = Point::new(px(0.0), px(0.0));
         let op = CanvasOp { op: "circle".into(), cx: 11.0, cy: 11.0, r: 8.25, stroke: "#0a84ff".into(), stroke_width: 1.65, ..Default::default() };
         let mut pb = PathBuilder::stroke(px(1.65));
-        assert!(circle_path(o, &op, &mut pb));
-        let path = pb.build().unwrap();
-        println!("circle stroke bounds: {:?}", path.bounds);
-        assert!((f32::from(path.bounds.size.width) - 18.15).abs() < 0.3,
-            "圆直径应约 18.15, got {}", f32::from(path.bounds.size.width));
+        let mut bb = BBox::new();
+        assert!(circle_path(o, &op, &mut pb, Some(&mut bb)));
+        println!("circle stroke bounds: {:?}", bb);
+        assert!((bb.width() - 16.5).abs() < 0.3,
+            "圆直径（控制点跨度，2r=16.5）应约 16.5, got {}", bb.width());
     }
 
     #[test]
