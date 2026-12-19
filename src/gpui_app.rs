@@ -16,7 +16,8 @@ use gpui::{
     AppContext, AsyncApp, Bounds, ClickEvent, Context, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, FontWeight, InteractiveElement, IntoElement,
     Overflow, ParentElement, Pixels, Point, Render, SharedString, Size, StatefulInteractiveElement,
-    Styled, TaskExt, TitlebarOptions, UTF16Selection, Window, WindowBounds, WindowOptions,
+    Styled, StyledImage, TaskExt, TitlebarOptions, UTF16Selection, Window, WindowBounds,
+    WindowOptions,
 };
 
 /// 应用线程消息。
@@ -257,6 +258,11 @@ struct TextInherit {
     ws: gpui::WhiteSpace,
     /// letter-spacing 字间距（像素，CSS 继承）。None=未设置（GPUI 默认 0）。
     letter_spacing: Option<f32>,
+    /// line-clamp 行数（CSS -webkit-line-clamp，0=不限）。虽非 CSS 继承属性，
+    /// 但约束容器内文本布局，沿祖先链传递（对齐 rust TextInherit）。
+    line_clamp: usize,
+    /// text-overflow:ellipsis（CSS 继承）。单行溢出截断+省略号。
+    ellipsis: bool,
 }
 
 impl Default for TextInherit {
@@ -269,6 +275,8 @@ impl Default for TextInherit {
             align: gpui::TextAlign::Left,
             ws: gpui::WhiteSpace::Normal,
             letter_spacing: None,
+            line_clamp: 0,
+            ellipsis: false,
         }
     }
 }
@@ -356,7 +364,26 @@ fn inherit_from(n: &SceneNode, inh: TextInherit) -> TextInherit {
         align: text_align_of(n).unwrap_or(inh.align),
         ws: white_space_of(n).unwrap_or(inh.ws),
         letter_spacing: n.px("letter-spacing").or(inh.letter_spacing),
+        line_clamp: n
+            .prop("line-clamp")
+            .and_then(parse_line_clamp)
+            .unwrap_or(inh.line_clamp),
+        ellipsis: n
+            .prop("text-overflow")
+            .map(|v| v.trim().eq_ignore_ascii_case("ellipsis"))
+            .unwrap_or(inh.ellipsis),
     }
+}
+
+/// CSS line-clamp 行数（对齐 rust style.rs::line_clamp_of）：
+/// 正整数有效；0/auto/none/非法=不限。
+fn parse_line_clamp(v: &str) -> Option<usize> {
+    let s = v.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("none") {
+        return Some(0);
+    }
+    // 非法/负数/0 一律视为"不限"(0)，覆盖继承值（对齐 rust line_clamp_of）。
+    Some(s.parse::<f32>().ok().filter(|&n| n > 0.0).map(|n| n as usize).unwrap_or(0))
 }
 
 /// Fragment 透明摊平（与 rust 后端 paint.rs flat_children 同语义）：组件包装层
@@ -414,6 +441,14 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         if let Some(w) = my.weight {
             el = el.font_weight(FontWeight(w));
         }
+        // line-clamp / text-overflow:ellipsis：官方 gpui 0.3.0 原生支持
+        // （TextStyle.line_clamp / text_overflow），对齐 rust 后端截断+省略号语义。
+        if my.line_clamp > 0 {
+            el = el.line_clamp(my.line_clamp);
+        }
+        if my.ellipsis {
+            el = el.text_overflow(gpui::TextOverflow::Truncate("…".into()));
+        }
         if !n.text.is_empty() {
             el = el.child(n.text.clone());
         }
@@ -443,6 +478,31 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         .w(px(cw))
         .h(px(ch))
         .into_any_element();
+    }
+    // img 原语：<img src>（data URI / 本地路径）走自解码 → 官方 RenderImage。
+    // object-fit 对齐 rust 后端 ObjectFit（CSS fill/contain/cover/none 语义）。
+    if n.kind.eq_ignore_ascii_case("img") {
+        let src = n.prop("src").unwrap_or("").to_string();
+        let (iw, ih) = (
+            n.px("width").unwrap_or(24.0),
+            n.px("height").unwrap_or(24.0),
+        );
+        let fit = match n.prop("object-fit").map(|s| s.trim().to_ascii_lowercase()) {
+            Some(v) if v == "fill" => gpui::ObjectFit::Fill,
+            Some(v) if v == "cover" => gpui::ObjectFit::Cover,
+            Some(v) if v == "none" => gpui::ObjectFit::None,
+            Some(v) if v == "scale-down" => gpui::ObjectFit::ScaleDown,
+            _ => gpui::ObjectFit::Contain, // contain 为 CSS 默认
+        };
+        if let Some(render) = crate::image::load(&src) {
+            return gpui::img(gpui::ImageSource::Render(render))
+                .object_fit(fit)
+                .w(px(iw))
+                .h(px(ih))
+                .into_any_element();
+        }
+        // 解码失败：保留占位盒（对齐 rust 后端安全跳过绘制、不破坏布局）。
+        return div().w(px(iw)).h(px(ih)).into_any_element();
     }
     let mut el = div().flex();
     el.style().flex_direction = Some(flex_direction(n));
@@ -489,10 +549,17 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     if let Some(basis) = flex.basis {
         el = el.flex_basis(px(basis));
     }
-    if let Some(bg) = n.prop("bg").or(n.prop("background-color")) {
-        // 材质色常为 rgba()/半透明 hex，走 color_rgba（与 rust 后端
-        // parse_color_rgba 同语义）；解析失败保持不着色而非灰兜底。
-        if let Some(c) = crate::canvas::color_rgba(bg) {
+    if let Some(bg) = n
+        .prop("bg")
+        .or_else(|| n.prop("background"))
+        .or_else(|| n.prop("background-color"))
+        .or_else(|| n.prop("background-image"))
+    {
+        // 官方 gpui 0.3.0 支持 2 色标线性渐变背景（Background::LinearGradient）。
+        // 先试 linear-gradient(...)，再回退纯色；解析失败保持不着色而非灰兜底。
+        if let Some(grad) = crate::canvas::parse_gradient_background(bg) {
+            el = el.bg(grad);
+        } else if let Some(c) = crate::canvas::color_rgba(bg) {
             el = el.bg(rgba(c));
         }
     }
@@ -1465,6 +1532,36 @@ mod tests {
             white_space_of(&node(&[("white-space", "bogus")])),
             None
         ));
+    }
+
+    #[test]
+    fn line_clamp_parses_css_values() {
+        assert_eq!(parse_line_clamp("3"), Some(3));
+        assert_eq!(parse_line_clamp("2.9"), Some(2)); // 截断对齐 rust `as usize`
+        assert_eq!(parse_line_clamp("0"), Some(0));
+        assert_eq!(parse_line_clamp("auto"), Some(0));
+        assert_eq!(parse_line_clamp("none"), Some(0));
+        assert_eq!(parse_line_clamp(""), Some(0));
+        assert_eq!(parse_line_clamp("-1"), Some(0)); // 负数过滤
+        assert_eq!(parse_line_clamp("bogus"), Some(0));
+    }
+
+    #[test]
+    fn text_overflow_and_line_clamp_inherit() {
+        let parent = inherit_from(
+            &node(&[("line-clamp", "2"), ("text-overflow", "ellipsis")]),
+            TextInherit::default(),
+        );
+        assert_eq!(parent.line_clamp, 2);
+        assert!(parent.ellipsis);
+        // 未声明则继承父值。
+        let child = inherit_from(&node(&[]), parent);
+        assert_eq!(child.line_clamp, 2);
+        assert!(child.ellipsis);
+        // 自身覆盖 line-clamp 不影响 ellipsis。
+        let override_ = inherit_from(&node(&[("line-clamp", "4")]), parent);
+        assert_eq!(override_.line_clamp, 4);
+        assert!(override_.ellipsis);
     }
 
     #[test]

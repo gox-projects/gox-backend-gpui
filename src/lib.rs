@@ -16,6 +16,7 @@ pub mod delta;
 pub mod events;
 pub mod frame;
 pub mod gpui_app;
+pub mod image;
 pub mod mirror;
 pub mod readback;
 

@@ -17,6 +17,7 @@ struct BBox {
     max_y: f32,
 }
 
+#[allow(dead_code)] // new/width/height 仅供几何回归测试使用；pt 供业务记录
 impl BBox {
     fn new() -> Self {
         Self {
@@ -159,6 +160,96 @@ pub fn color_rgba(s: &str) -> Option<u32> {
         "yellow" => 0xe6c828ff,
         _ => return None,
     })
+}
+
+/// 解析 CSS `linear-gradient(...)` 为官方 gpui 0.3.0 的 `Background`（线性渐变）。
+///
+/// 官方 `Background` 仅支持 2 个色标（`colors: [LinearColorStop; 2]`），故多色标
+/// 渐变取首尾两色（诚实降级，与 rust 后端多色标全精度有细微视觉差异）。角度语义
+/// 与 CSS 一致：0deg=向上、顺时针；`to right/bottom/...` 亦支持。
+///
+/// 返回 None 表示非渐变 / 无法解析（调用方回退纯色 bg）。
+pub fn parse_gradient_background(s: &str) -> Option<gpui::Background> {
+    let s = s.trim();
+    let low = s.to_ascii_lowercase();
+    let prefix = "linear-gradient(";
+    if !low.starts_with(prefix) || !s.ends_with(')') {
+        return None;
+    }
+    let inner = &s[prefix.len()..s.len() - 1];
+    // 顶层逗号切分（忽略 rgba(...) 内的逗号）。
+    let parts = split_top_level(inner, ',');
+    if parts.len() < 2 {
+        return None;
+    }
+
+    // 首段若为角度（deg/turn/to X），取作角度并移除；否则用 CSS 默认 180（向下）。
+    let mut angle = 180.0f32;
+    let mut color_parts = parts.as_slice();
+    if let Some(a) = parse_css_angle(parts[0].trim()) {
+        angle = a;
+        color_parts = &parts[1..];
+    }
+
+    // 每段取首个 token 作为颜色（其后是位置，如 0% / 45% / 1ch，官方只取首尾色标故忽略位置）。
+    let mut colors: Vec<gpui::LinearColorStop> = Vec::new();
+    for part in color_parts {
+        let token = part.trim().split_whitespace().next().unwrap_or("");
+        if let Some(c) = color_rgba(token) {
+            colors.push(gpui::linear_color_stop(gpui::rgba(c), colors.len() as f32));
+        }
+    }
+    if colors.len() < 2 {
+        return None;
+    }
+    let first = colors[0];
+    let last = colors[colors.len() - 1];
+    Some(gpui::linear_gradient(angle, first, last))
+}
+
+/// 按顶层分隔符切分（忽略括号内的分隔符，如 rgba(...)）。
+fn split_top_level(s: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ if c == sep && depth == 0 => {
+                out.push(s[start..i].to_string());
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(s[start..].to_string());
+    out
+}
+
+/// 解析 CSS 角度：180deg / 0.25turn / to right 等 → 度（0=向上，顺时针）。
+fn parse_css_angle(s: &str) -> Option<f32> {
+    let s = s.trim().to_ascii_lowercase();
+    if let Some(v) = s.strip_suffix("deg") {
+        return v.trim().parse::<f32>().ok();
+    }
+    if let Some(v) = s.strip_suffix("turn") {
+        return v.trim().parse::<f32>().ok().map(|x| x * 360.0);
+    }
+    if let Some(rest) = s.strip_prefix("to ") {
+        let mut angle = 0.0f32;
+        for d in rest.split_whitespace() {
+            angle = match d {
+                "top" => 0.0,
+                "right" => 90.0,
+                "bottom" => 180.0,
+                "left" => 270.0,
+                _ => angle,
+            };
+        }
+        return Some(angle);
+    }
+    None
 }
 
 /// 解析 CSS/GX `box-shadow` token 为 GPUI 原生 BoxShadow。
@@ -638,6 +729,33 @@ mod tests {
         assert!((ops[0].r - 5.9).abs() < 1e-5);
         assert_eq!(ops[0].stroke_width, 1.65);
         assert_eq!(ops[1].d, "M1 1 L2 2");
+    }
+
+    #[test]
+    fn gradient_background_parses_css_linear_gradient() {
+        // 两色标：角度 + 首尾色都应解析为官方 LinearGradient Background。
+        let g = parse_gradient_background("linear-gradient(90deg, #ff0000 0%, #0000ff 100%)")
+            .expect("应解析出渐变");
+        assert!(g.as_solid().is_none(), "渐变不是纯色");
+        let dbg = format!("{:?}", g);
+        assert!(dbg.contains("LinearGradient"), "{}", dbg);
+        assert!(dbg.contains("90"), "角度应保留 90: {}", dbg);
+
+        // to right 方向关键字、rgba 内逗号（顶层切分不误伤）。
+        let g2 = parse_gradient_background(
+            "linear-gradient(to right, rgba(255,0,0,0.5), rgba(0,0,255,1))",
+        )
+        .expect("to right 渐变");
+        assert!(format!("{:?}", g2).contains("90"));
+
+        // 默认角度（无角度段）：CSS 默认 180deg。
+        let g3 = parse_gradient_background("linear-gradient(#fff, #000)").expect("默认角度渐变");
+        assert!(format!("{:?}", g3).contains("180"));
+
+        // 非渐变 / 单色标 / 坏颜色回退 None（调用方走纯色）。
+        assert!(parse_gradient_background("#ff0000").is_none());
+        assert!(parse_gradient_background("linear-gradient(#ff0000)").is_none());
+        assert!(parse_gradient_background("linear-gradient(nope, bad)").is_none());
     }
 
     #[test]

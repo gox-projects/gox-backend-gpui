@@ -1675,11 +1675,14 @@ dependencies = [
 name = "gox-backend-gpui"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "futures",
  "gpui",
  "gpui_platform",
+ "image",
  "libc",
  "serde_json",
+ "smallvec",
  "x11",
 ]
 
@@ -2451,6 +2454,7 @@ dependencies = [
  "qoi",
  "ravif",
  "rayon",
+ "rgb",
  "tiff",
  "zune-core",
  "zune-jpeg",

@@ -15,6 +15,11 @@ gpui = { version = "0.3.0" }
 gpui_platform = { version = "0.3.0", features = ["font-kit", "x11", "wayland"] }
 serde_json = "1"
 futures = "0.3"
+# img 原语：解码 GoX 场景常见的 data URI（base64 PNG/JPEG/WebP/GIF）为官方 RenderImage。
+# image 版本须与官方 gpui 0.3.0 一致（0.25.x），否则 Frame 类型不匹配。
+image = "0.25"
+base64 = "0.23"
+smallvec = "1"
 # native-window 像素回读：X11 XGetImage 抓真实窗口像素（非 GPU framebuffer readback）。
 # x11 crate 已由 gpui_platform(x11 feature) 间接引入，此处显式声明以锁定 API。
 x11 = { version = "2.21", features = ["xlib"] }
