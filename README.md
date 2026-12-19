@@ -70,7 +70,14 @@ gox-backend/rust 一致：kind / node_id / event / text / x / y / mods）。
     每帧采样写回临时树，onTransitionStart/End、onAnimationStart/End 生命周期事件
     经 C ABI 回投 Go；ticker 仅在有动画时持续重绘，静止零开销）
   + **position:sticky**（滚动容器挂 ScrollHandle 追踪偏移，sticky 节点按滚动量
-    施加 relative top 补偿实现吸附，对齐 rust clamp 算法；content_y=0 近似表头场景）。
+    施加 relative top 补偿实现吸附，对齐 rust clamp 算法；content_y=0 近似表头场景）
+  + **滚动惯性 + 橡皮筋回弹**（从 rust 后端同源移植 `scroll_physics.rs`：FlingMotion
+    指数衰减解析积分 + RubberBand 双曲线饱和 + ScrollFling 状态机，可打断、帧率无关；
+    窗口级捕获滚轮 delta 注入物理引擎，ticker 每帧 tick 写回 ScrollHandle::set_offset，
+    与 rust 后端逐值对拍）
+  + **长按 / 轻扫手势**（同源移植 `gesture.rs`：驻留 ≥500ms 发 onLongPress、
+    位移 ≥24px 按主轴发 onSwipe，含方向+位移，与 drag 互斥；元素级 down 记命中节点、
+    ticker tick 判长按、up 发轻扫，经 C ABI 回投 Go）
 - 平台限制（官方 gpui 0.3.0 API 硬约束，非本后端取舍）：
   - `transform`（scale/rotate/translate）：官方无元素级 transform API（仅 svg/path
     绘制带变换矩阵），普通 div 无法无损映射，暂不渲染；showcase 未依赖。
@@ -79,6 +86,10 @@ gox-backend/rust 一致：kind / node_id / event / text / x / y / mods）。
   - `sticky` 自然位置精确值：保留模式布局下无法读取元素未吸附的自然坐标，
     按 content_y=0（表头/工具栏位于滚动内容顶部）近似；中部 sticky 元素吸附
     时机可能提前，常见吸顶场景正确。
+  - 橡皮筋越界**视觉**：GPUI 在 prepaint 阶段把 ScrollHandle offset 硬 clamp 到
+    `[-scroll_max, 0]`，越界拉伸的显示位移被吃掉；物理引擎的 rubber-band 压缩与
+    弹簧回弹计算逐值对齐 rust（数值回放/单测覆盖），但越界"拉伸形变"这一视觉
+    细节无法在保留模式下呈现，界内惯性滑行与回弹到界内完全正常。
   - 多窗口：官方支持但需独立工程，暂未接。
 - **文本/IME 输入（已支持）**：预制 Input 的点击聚焦 + 键盘/IME 文本输入
   经 GPUI 原生 `InputHandler`（根 view 常驻 focus_handle，paint 期注册

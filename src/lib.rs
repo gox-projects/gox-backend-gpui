@@ -16,10 +16,12 @@ pub mod canvas;
 pub mod delta;
 pub mod events;
 pub mod frame;
+pub mod gesture;
 pub mod gpui_app;
 pub mod image;
 pub mod mirror;
 pub mod readback;
+pub mod scroll_physics;
 pub mod spring;
 pub mod sticky;
 

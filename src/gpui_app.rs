@@ -20,6 +20,8 @@ use gpui::{
     WindowOptions,
 };
 use crate::animation::{self, Animator};
+use crate::gesture::{GestureMachine, GestureSignal, SwipeDir};
+use crate::scroll_physics::ScrollFling;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -48,23 +50,36 @@ pub struct FrameView {
     /// 滚动容器 handle（按 nid）：overflow:scroll 节点挂 ScrollHandle，
     /// sticky 后代读取最近滚动祖先的 offset 做吸附补偿。
     scroll_handles: HashMap<u64, gpui::ScrollHandle>,
+    /// 滚动惯性状态（按 nid）：窗口级捕获滚轮 delta 注入 kick，
+    /// ticker 每帧 tick 写回 ScrollHandle::set_offset（含橡皮筋压缩 + 回弹）。
+    scroll_flings: HashMap<u64, ScrollFling>,
+    /// 长按/轻扫手势状态机：元素级 pointer_down 记命中节点，窗口级
+    /// move/up 喂位置，ticker 里 tick 发长按、up 发轻扫。
+    gesture: GestureMachine,
+    /// 手势/滚动物理统一单调时钟基准（与 anim_origin 同一时刻，保证
+    /// kick/tick 与动画采样共用时间轴）。
+    motion_origin: Instant,
     /// 动画 ticker 保活（drop 即停止周期 notify）。
     _anim_ticker: Option<gpui::Task<()>>,
 }
 
 impl Render for FrameView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 视图句柄：窗口事件闭包（'static）经它读/写 FrameView 的物理状态。
+        // GPUI 每帧清空并重新注册窗口级监听，故闭包每帧新建、句柄始终有效。
+        let view = cx.entity();
         // 窗口级 pointer_move 监听：paint 期注册（GPUI 每帧清空重注册），
         // 事件 JSON 协议与 rust 后端一致（Go Host 翻译层零改动）。
-        window.on_mouse_event(|ev: &gpui::MouseMoveEvent, _phase, _window, _app| {
-            crate::events::fire_event(
-                "pointer_move",
-                "",
-                "",
-                f32::from(ev.position.x),
-                f32::from(ev.position.y),
-            );
-        });
+        // 同时喂手势状态机（仅更新末位置，swipe 在抬起时判定）。
+        {
+            let v = view.clone();
+            window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, _phase, _window, app| {
+                let x = f32::from(ev.position.x);
+                let y = f32::from(ev.position.y);
+                v.update(app, |this, _cx| this.gesture.pointer_move(x, y));
+                crate::events::fire_event("pointer_move", "", "", x, y);
+            });
+        }
         // L4 原生输入诊断：窗口级按下/抬起（与 on_click 命中测试共用 GPUI 事件系统）。
         window.on_mouse_event(|ev: &gpui::MouseDownEvent, _phase, _window, _app| {
             crate::events::fire_event(
@@ -75,15 +90,42 @@ impl Render for FrameView {
                 f32::from(ev.position.y),
             );
         });
-        window.on_mouse_event(|ev: &gpui::MouseUpEvent, _phase, _window, _app| {
-            crate::events::fire_event(
-                "pointer_up",
-                "",
-                "",
-                f32::from(ev.position.x),
-                f32::from(ev.position.y),
-            );
-        });
+        // 抬起：喂手势状态机 → 发轻扫信号。长按由 ticker 里 gesture.tick 发。
+        {
+            let v = view.clone();
+            window.on_mouse_event(move |ev: &gpui::MouseUpEvent, _phase, _window, app| {
+                let x = f32::from(ev.position.x);
+                let y = f32::from(ev.position.y);
+                v.update(app, |this, _cx| {
+                    for sig in this.gesture.pointer_up(x, y) {
+                        Self::fire_gesture(sig, x, y);
+                    }
+                });
+                crate::events::fire_event("pointer_up", "", "", x, y);
+            });
+        }
+        // 滚轮接管：GPUI 原生 overflow:scroll 在 Bubble 阶段线性改 offset（无惯性、
+        // 硬 clamp）。这里在 Capture 阶段 stop_propagation 阻止原生，改为把 delta
+        // 注入 ScrollFling 物理引擎（即时跟手 + 指数惯性 + 橡皮筋 + 回弹），
+        // ticker 每帧 tick 后写回 ScrollHandle::set_offset。对齐 rust 后端手感。
+        {
+            let v = view.clone();
+            window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, app| {
+                if phase != gpui::DispatchPhase::Capture {
+                    return;
+                }
+                let line_h = window.line_height();
+                let dx = f32::from(ev.delta.pixel_delta(line_h).x);
+                let dy = f32::from(ev.delta.pixel_delta(line_h).y);
+                let px = f32::from(ev.position.x);
+                let py = f32::from(ev.position.y);
+                let handled = v.update(app, |this, _cx| this.on_scroll_capture(px, py, dx, dy));
+                if handled {
+                    // 命中滚动容器并已接管：阻止 GPUI 原生 Bubble 阶段线性滚动。
+                    app.stop_propagation();
+                }
+            });
+        }
 
         let raw_tree = self.mirror.read(cx).root.clone();
         // 动画采样：对齐 rust 后端 Renderer::prepare——按当前时间推进 Animator，
@@ -136,7 +178,7 @@ impl Render for FrameView {
         // dispatch 节点打开的 paint 上下文调用（DispatchTree::active_node unwrap
         // panic）。挂到根元素 capture 相：覆盖全窗口、不依赖焦点、单相单次回调。
         // IME 文本（中文等）不走 key 事件，走下方 InputHandler → ime_commit。
-        let view = cx.entity();
+        // view 句柄在 render 开头已取，此处直接复用。
         let focus_handle = self.focus_handle.clone();
         div()
             .size_full()
@@ -183,6 +225,116 @@ impl Render for FrameView {
                 ime_layer
             })
             .into_any_element()
+    }
+}
+
+impl FrameView {
+    /// 把手势状态机产出的信号回投为 wire 事件（对齐 rust 后端
+    /// lib.rs::fire_gesture_signals）：kind=click、event=onLongPress/onSwipe、
+    /// value=方向:dx,dy。Go 侧派发助手按 event 名路由到节点 handler。
+    fn fire_gesture(sig: GestureSignal, x: f32, y: f32) {
+        match sig {
+            GestureSignal::LongPress { node } => {
+                crate::events::fire_gesture_event(&node, "onLongPress", "", x, y);
+            }
+            GestureSignal::Swipe { node, dir, dx, dy } => {
+                let d = match dir {
+                    SwipeDir::Left => "left",
+                    SwipeDir::Right => "right",
+                    SwipeDir::Up => "up",
+                    SwipeDir::Down => "down",
+                };
+                crate::events::fire_gesture_event(
+                    &node,
+                    "onSwipe",
+                    &format!("{d}:{dx:.1},{dy:.1}"),
+                    x,
+                    y,
+                );
+            }
+        }
+    }
+
+    /// 滚轮捕获（Capture 阶段）：找到指针命中的滚动容器，把 delta 注入
+    /// ScrollFling。返回是否命中并已处理（命中则调用方 stop_propagation 阻止
+    /// GPUI 原生线性滚动）。时间基准 motion_origin 与 ticker 共用。
+    fn on_scroll_capture(&mut self, px_pos: f32, py_pos: f32, _dx: f32, dy: f32) -> bool {
+        // 只处理垂直滚动（GoX 场景绝大多数为纵向列表/内容）；横向留原生。
+        if dy == 0.0 {
+            return false;
+        }
+        // 命中判定：用各 ScrollHandle 的 bounds 与 pointer 位置比对，取面积最小
+        // （最内层）的包含者。bounds/prepaint 后才有值，首帧前为空则交回原生。
+        let mut hit: Option<(u64, f32)> = None; // (nid, area)
+        for (&nid, handle) in self.scroll_handles.iter() {
+            let b = handle.bounds();
+            let l = f32::from(b.left());
+            let t = f32::from(b.top());
+            let h = f32::from(b.size.height);
+            let w = f32::from(b.size.width);
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            if px_pos >= l && px_pos <= l + w && py_pos >= t && py_pos <= t + h {
+                let area = w * h;
+                match hit {
+                    None => hit = Some((nid, area)),
+                    Some((_, best_area)) if area < best_area => hit = Some((nid, area)),
+                    _ => {}
+                }
+            }
+        }
+        let Some((nid, _)) = hit else { return false };
+
+        // GPUI offset.y 向下滚动为负；原生 scroll_offset.y += delta_y 说明
+        // delta_y 向下滚为负。ScrollFling 的 scroll-top 向下为正，故取 -dy。
+        let delta_top = -dy;
+        let now_s = self.motion_origin.elapsed().as_secs_f64();
+        let handle = self.scroll_handles.get(&nid).cloned().unwrap();
+        let cur_top = -f32::from(handle.offset().y); // offset.y 负 → scroll-top 正
+        let max_top = f32::from(handle.max_offset().y).max(0.0);
+        let extent = f32::from(handle.bounds().size.height);
+        let fling = self.scroll_flings.entry(nid).or_insert_with(|| {
+            ScrollFling::new(cur_top, 0.0, max_top, extent, now_s)
+        });
+        fling.set_bounds(0.0, max_top, extent);
+        fling.kick(delta_top, now_s);
+        // 即时跟手：kick 后立刻写回显示值（含橡皮筋压缩），不等下一 tick。
+        let display = fling.tick(now_s);
+        handle.set_offset(gpui::point(px(0.0), px(-display)));
+        true
+    }
+
+    /// 滚动惯性每帧推进：tick 所有活跃 ScrollFling，写回对应 ScrollHandle。
+    /// 返回本帧是否有滚动位置变化（供 ticker 决定是否 notify）。
+    fn tick_scroll_flings(&mut self) -> bool {
+        if self.scroll_flings.is_empty() {
+            return false;
+        }
+        let now_s = self.motion_origin.elapsed().as_secs_f64();
+        let mut updates: Vec<(u64, f32)> = Vec::new();
+        for (&nid, f) in self.scroll_flings.iter_mut() {
+            if f.is_active() {
+                updates.push((nid, f.tick(now_s)));
+            }
+        }
+        self.scroll_flings.retain(|_, f| f.is_active());
+        for (nid, display) in updates {
+            if let Some(handle) = self.scroll_handles.get(&nid) {
+                // GPUI offset.y 向下滚动为负；display 是 scroll-top（向下为正）。
+                handle.set_offset(gpui::point(px(0.0), px(-display)));
+            }
+        }
+        !self.scroll_flings.is_empty()
+    }
+
+    /// 手势长按每帧判定：ticker 调用，产出的信号回投 wire。
+    fn tick_gesture(&mut self) {
+        let now_ms = self.motion_origin.elapsed().as_millis();
+        let sigs = self.gesture.tick(now_ms);
+        for sig in sigs {
+            Self::fire_gesture(sig, 0.0, 0.0);
+        }
     }
 }
 
@@ -919,7 +1071,22 @@ fn render_node(
             }
         }
         if has_events && !pe_none {
-            el.on_click(cx.listener(move |_this, ev: &ClickEvent, _window, _cx| {
+            // 手势起点：元素级按下记录命中节点 + 坐标，喂长按/轻扫状态机。
+            // 用 cx.listener 拿 &mut FrameView；时间基准 motion_origin 与 ticker 共用。
+            let g_nid = nid.to_string();
+            el.on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, _cx| {
+                    let now_ms = this.motion_origin.elapsed().as_millis();
+                    this.gesture.pointer_down(
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        &g_nid,
+                        now_ms,
+                    );
+                }),
+            )
+            .on_click(cx.listener(move |_this, ev: &ClickEvent, _window, _cx| {
                 // 官方 gpui 0.3.0：ClickEvent 是枚举（Mouse/Keyboard/Touch）。
                 let (x, y) = match ev {
                     ClickEvent::Mouse(m) => {
@@ -1194,6 +1361,9 @@ fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver
                         animator: Animator::new(),
                         anim_origin: Instant::now(),
                         scroll_handles: HashMap::new(),
+                        scroll_flings: HashMap::new(),
+                        gesture: GestureMachine::new(),
+                        motion_origin: Instant::now(),
                         _anim_ticker: None,
                     });
                     // 根 view 常驻聚焦：GX 自绘输入框不占 GPUI 原生焦点，须主动
@@ -1230,7 +1400,12 @@ fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver
                                 .timer(std::time::Duration::from_millis(16))
                                 .await;
                             let Some(view) = weak.upgrade() else { break };
-                            let need = cx.read_entity(&view, |this, cx| {
+                            // 一次 update 内完成：滚动惯性逐帧推进（写回 offset）、
+                            // 手势长按判定（回投事件），并汇总是否需要下一帧重绘。
+                            let need = view.update(cx, |this, cx| {
+                                let scroll_moved = this.tick_scroll_flings();
+                                this.tick_gesture();
+                                let gesture_armed = this.gesture.is_armed();
                                 let tree_anim = this
                                     .mirror
                                     .read(cx)
@@ -1238,7 +1413,10 @@ fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver
                                     .as_ref()
                                     .map(|r| animation::tree_has_animation(r))
                                     .unwrap_or(false);
-                                tree_anim || this.animator.is_active()
+                                tree_anim
+                                    || this.animator.is_active()
+                                    || scroll_moved
+                                    || gesture_armed
                             });
                             if need {
                                 let _ = view.update(cx, |_, cx| cx.notify());

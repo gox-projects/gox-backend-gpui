@@ -93,6 +93,36 @@ pub fn fire_anim_event(
     cb(ctx as *mut _, c.as_ptr());
 }
 
+/// 手势信号回投（onLongPress / onSwipe）。协议与 rust 后端
+/// protocol::InputEvent 的 fire_gesture_signals 对齐：kind=click、
+/// event=onLongPress/onSwipe、value=方向描述（swipe）、x/y 为指针位置。
+/// Go 侧 inputEvent.value 字段早已支持，派发助手按 event 名路由到节点 handler。
+pub fn fire_gesture_event(
+    node_id: &str,
+    event: &str,
+    value: &str,
+    x: f32,
+    y: f32,
+) {
+    let sink = EVENT_SINK.lock().unwrap().clone();
+    let Some((cb, ctx)) = sink else { return };
+    let obj = serde_json::json!({
+        "kind": "click",
+        "node_id": node_id,
+        "event": event,
+        "text": "",
+        "x": x,
+        "y": y,
+        "mods": "",
+        "value": value,
+        "width": 0.0,
+        "height": 0.0,
+    });
+    if let Ok(c) = CString::new(obj.to_string()) {
+        cb(ctx as *mut _, c.as_ptr());
+    }
+}
+
 /// UTF-8 字节偏移 → UTF-16 code unit 偏移。
 /// 官方 gpui 0.3.0 未导出该函数（GPUI-CE 有），故在此内联等价实现，供
 /// EntityInputHandler::selected_text_range 回读 IME 文本长度使用。
@@ -277,6 +307,26 @@ mod tests {
             serde_json::from_str(&LAST_RESIZE.lock().unwrap().clone()).unwrap();
         assert_eq!(v["kind"], "ime_preedit");
         assert_eq!(v["text"], "zhong");
+    }
+
+    #[test]
+    fn gesture_event_carries_direction_value() {
+        let _g = SINK_GUARD.lock().unwrap();
+        set_event_sink(resize_cb, std::ptr::null_mut());
+        fire_gesture_event("list", "onSwipe", "left:-60.0,2.0", 40.0, 102.0);
+        let v: serde_json::Value =
+            serde_json::from_str(&LAST_RESIZE.lock().unwrap().clone()).unwrap();
+        assert_eq!(v["kind"], "click");
+        assert_eq!(v["node_id"], "list");
+        assert_eq!(v["event"], "onSwipe");
+        assert_eq!(v["value"], "left:-60.0,2.0");
+        assert_eq!(v["x"], 40.0);
+
+        fire_gesture_event("cell", "onLongPress", "", 10.0, 20.0);
+        let v: serde_json::Value =
+            serde_json::from_str(&LAST_RESIZE.lock().unwrap().clone()).unwrap();
+        assert_eq!(v["event"], "onLongPress");
+        assert_eq!(v["value"], "");
     }
 
     #[test]

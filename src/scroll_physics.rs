@@ -1,0 +1,279 @@
+//! 滚动手感物理模型（GPUI 移植）。语义逐行对齐 gox-core/runtime/scene/scroll_physics.go
+//! 与 gox-backend/rust/rust/src/scroll_physics.rs，保证四端（Skia/Web/Rust/GPUI）
+//! 惯性滑行与橡皮筋回弹逐值一致。纯逻辑无渲染依赖。
+//!
+//! 与 Rust 版唯一的模块路径差异：回弹弹簧用 `crate::spring`（本后端已同源移植的
+//! 解析弹簧引擎），其余公式、常量、状态机逐行相同。
+
+use crate::spring;
+
+/// 惯性滑行：速度按指数衰减，位移用解析积分，帧率无关。
+///   v(t) = v0·e^(-t/τ)
+///   x(t) = from + v0·τ·(1 - e^(-t/τ))
+#[derive(Clone, Copy, Debug)]
+pub struct FlingMotion {
+    from: f32,
+    v0: f32,
+    tau: f32,
+    start_s: f64,
+}
+
+/// iOS 风格减速时间常数（秒）。v0·tau 是一次轻扫的总滑行距离。
+pub const DEFAULT_FLING_TAU: f32 = 0.33;
+const FLING_STOP_VEL: f32 = 8.0;
+
+impl FlingMotion {
+    pub fn new(from: f32, v0: f32, tau: f32, start_s: f64) -> Self {
+        let tau = if tau <= 0.0 { DEFAULT_FLING_TAU } else { tau };
+        FlingMotion { from, v0, tau, start_s }
+    }
+
+    /// 返回 (位置, 速度, 是否已静止)。静止后固定在渐近终点。
+    pub fn sample(&self, now_s: f64) -> (f32, f32, bool) {
+        let mut t = now_s - self.start_s;
+        if t < 0.0 { t = 0.0; }
+        let decay = (-t / self.tau as f64).exp() as f32;
+        let v = self.v0 * decay;
+        if v.abs() < FLING_STOP_VEL {
+            return (self.from + self.v0 * self.tau, 0.0, true);
+        }
+        let pos = self.from + self.v0 * self.tau * (1.0 - decay);
+        (pos, v, false)
+    }
+}
+
+/// 橡皮筋饱和系数（相对视口尺寸）。
+pub const RUBBER_CONSTANT: f32 = 0.55;
+
+/// 把越界位移 x（px，正值）压缩为显示位移：(c·x)/(c+x)，c=RUBBER_CONSTANT·extent。
+/// x<=0 返回 0；extent<=0 时按 1 处理避免除零。
+pub fn rubber_band(x: f32, extent: f32) -> f32 {
+    if x <= 0.0 { return 0.0; }
+    let extent = if extent <= 0.0 { 1.0 } else { extent };
+    let c = RUBBER_CONSTANT * extent;
+    (c * x) / (c + x)
+}
+
+// ---- 单容器滚动惯性状态机（纯逻辑，渲染端仅做写回） ----
+
+/// 滚轮速度增益：delta_px 转成初速度的系数（px/s per px）。
+/// 一次 40px 的滚轮跳变 → 初速 40*12=480px/s → 惯性滑行约 480*0.33≈158px。
+const FLING_GAIN: f32 = 12.0;
+/// 初速上限，防止连续快速滚轮叠加出失控速度。
+const FLING_MAX_VEL: f32 = 6000.0;
+
+/// 单个滚动容器的惯性状态。
+///
+/// 语义：滚轮 delta 立即加到 pos（即时跟手），同时把速度记入 fling；随后每帧
+/// `tick` 用解析解推进惯性。pos 允许越过 [min,max]（over-scroll），写回显示值时
+/// 越界部分经 `rubber_band` 压缩；`tick` 末尾若速度衰减到静止且仍越界，则用
+/// 弹簧把 pos 拉回最近边界，形成回弹。
+#[derive(Clone, Debug)]
+pub struct ScrollFling {
+    pos: f32,
+    vel: f32,
+    min: f32,
+    max: f32,
+    extent: f32,
+    last_s: f64,
+    /// 回弹弹簧：Some((motion, target))，越界回位期间生效。
+    rebound: Option<(spring::SpringMotion, f32)>,
+}
+
+impl ScrollFling {
+    pub fn new(pos: f32, min: f32, max: f32, extent: f32, now_s: f64) -> Self {
+        ScrollFling { pos, vel: 0.0, min, max, extent, last_s: now_s, rebound: None }
+    }
+
+    /// 更新边界/视口（场景帧到达后调用），不改变位置。
+    pub fn set_bounds(&mut self, min: f32, max: f32, extent: f32) {
+        self.min = min;
+        self.max = max;
+        self.extent = extent;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.vel.abs() >= FLING_STOP_VEL || self.rebound.is_some()
+    }
+
+    /// 只读观测：当前内部物理位置（未叠加橡皮筋压缩）。供真实场景回放/诊断使用。
+    pub fn pos(&self) -> f32 { self.pos }
+    /// 只读观测：当前速度（px/s）。
+    pub fn velocity(&self) -> f32 { self.vel }
+    /// 只读观测：是否处于越界回弹态。
+    pub fn is_rebounding(&self) -> bool { self.rebound.is_some() }
+
+    /// 滚轮冲量：delta_px（px，向下为正）立即改 pos，并叠加到惯性速度。
+    pub fn kick(&mut self, delta_px: f32, now_s: f64) {
+        // 先把上一帧到现在的惯性推进到"当下"，保证速度连续。
+        self.advance(now_s);
+        self.pos += delta_px;
+        self.vel = (self.vel + delta_px * FLING_GAIN).clamp(-FLING_MAX_VEL, FLING_MAX_VEL);
+        self.rebound = None; // 用户再次滚动，取消回弹（速度连续）。
+        self.last_s = now_s;
+    }
+
+    /// 把内部状态推进到 now_s（不改显示值）。
+    fn advance(&mut self, now_s: f64) {
+        let dt = (now_s - self.last_s).max(0.0) as f32;
+        if dt <= 0.0 {
+            return;
+        }
+        if let Some((motion, _target)) = self.rebound {
+            let (p, _v, settled) = motion.sample(now_s);
+            if settled {
+                self.pos = self.clamp_to_bounds(p);
+                self.vel = 0.0;
+                self.rebound = None;
+            } else {
+                self.pos = p;
+            }
+        } else {
+            // 指数衰减位移：pos += v*tau*(1-e^(-dt/tau))；v 同步衰减。
+            let decay = (-dt / self.pos_tau()).exp();
+            self.pos += self.vel * self.pos_tau() * (1.0 - decay);
+            self.vel *= decay;
+            if self.vel.abs() < FLING_STOP_VEL {
+                self.vel = 0.0;
+            }
+        }
+        self.last_s = now_s;
+    }
+
+    fn pos_tau(&self) -> f32 { DEFAULT_FLING_TAU }
+
+    fn clamp_to_bounds(&self, p: f32) -> f32 {
+        p.max(self.min).min(self.max)
+    }
+
+    /// 每帧推进并返回当前应写回 scroll-top 的显示值（含橡皮筋压缩）。
+    pub fn tick(&mut self, now_s: f64) -> f32 {
+        self.advance(now_s);
+        // 惯性已停且仍越界 → 启动回弹。
+        if self.rebound.is_none() && self.vel == 0.0 {
+            let target = self.clamp_to_bounds(self.pos);
+            if (self.pos - target).abs() > 0.5 {
+                let spec = spring::preset("smooth").unwrap();
+                let motion = spring::SpringMotion::new(spec, self.pos, target, 0.0, now_s);
+                self.rebound = Some((motion, target));
+                return self.rubber_display(self.pos);
+            }
+        }
+        self.rubber_display(self.pos)
+    }
+
+    /// 越界压缩：上限越界向下压、下限越界向上压，界内原样。
+    fn rubber_display(&self, p: f32) -> f32 {
+        if p > self.max {
+            self.max + rubber_band(p - self.max, self.extent)
+        } else if p < self.min {
+            self.min - rubber_band(self.min - p, self.extent)
+        } else {
+            p
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fling_monotonic_and_stops() {
+        let m = FlingMotion::new(0.0, 1000.0, 0.33, 0.0);
+        let (p, v, settled) = m.sample(3.0);
+        assert!(settled);
+        assert!((p - 330.0).abs() < 1e-3, "渐近终点 {}", p);
+        assert_eq!(v, 0.0);
+    }
+
+    #[test]
+    fn fling_interruptible() {
+        let m = FlingMotion::new(0.0, 1000.0, 0.33, 0.0);
+        let (p1, v1, _) = m.sample(0.15);
+        let m2 = FlingMotion::new(p1, v1, 0.33, 0.15);
+        let (p2, v2, _) = m2.sample(0.15);
+        assert!((p1 - p2).abs() < 1e-5 && (v1 - v2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rubber_band_saturates() {
+        let c = 0.55 * 600.0;
+        assert_eq!(rubber_band(-10.0, 600.0), 0.0);
+        let got = rubber_band(100.0, 600.0);
+        assert!((got - (c * 100.0) / (c + 100.0)).abs() < 1e-4);
+        assert!(rubber_band(10000.0, 600.0) <= c + 1e-3);
+    }
+
+    #[test]
+    fn fling_state_coasts_then_stops_in_bounds() {
+        let mut s = ScrollFling::new(0.0, 0.0, 2000.0, 600.0, 0.0);
+        s.kick(40.0, 0.0); // 初速 480px/s，pos=40
+        assert!(s.is_active());
+        let mut last = 0.0f32;
+        for i in 1..=200 {
+            last = s.tick(i as f64 * 0.016);
+        }
+        assert!(!s.is_active(), "最终应静止");
+        assert!(last > 100.0 && last <= 2000.0, "应惯性滑行一段且在界内: {}", last);
+    }
+
+    #[test]
+    fn fling_state_rubber_band_and_rebound() {
+        // 内容很短（max=100），大力上滚越过下边界 → 应橡皮筋压缩后回弹到界内。
+        let mut s = ScrollFling::new(50.0, 0.0, 100.0, 600.0, 0.0);
+        s.kick(600.0, 0.0); // 越界冲量
+        let over = s.tick(0.0);
+        assert!(over > 100.0, "越界应显示橡皮筋位移: {}", over);
+        // 推进足够久，回弹把位置拉回 max=100。
+        let mut last = over;
+        for i in 1..=400 {
+            last = s.tick(i as f64 * 0.016);
+        }
+        assert!(!s.is_active(), "回弹后应静止");
+        assert!((last - 100.0).abs() < 1.0, "应回弹到 max: {}", last);
+    }
+
+    /// 与 gox-backend/rust/rust/src/scroll_physics.rs 逐值对拍的 golden 断言：
+    /// 同一 FlingMotion/RubberBand 输入在四端必须给出相同数值（f32 舍入级）。
+    #[test]
+    fn golden_values_match_rust_backend() {
+        // FlingMotion(0,1000,0.33,0) 在 t=0.1/0.2/0.5 的 (pos, vel)
+        let m = FlingMotion::new(0.0, 1000.0, 0.33, 0.0);
+        // 期望值由解析解 x(t)=v0·τ(1-e^(-t/τ))、v(t)=v0·e^(-t/τ) 算出。
+        let cases = [
+            (0.1f64, 86.269_684f32, 738.576_72f32),
+            (0.2, 149.986_46, 545.495_6),
+            (0.5, 257.474_28, 219.774_89),
+        ];
+        for (t, want_p, want_v) in cases {
+            let (p, v, settled) = m.sample(t);
+            assert!(!settled);
+            assert!((p - want_p).abs() < 1e-3, "t={t} pos {p} vs {want_p}");
+            assert!((v - want_v).abs() < 1e-2, "t={t} vel {v} vs {want_v}");
+        }
+        // RubberBand(100,600) ≈ 76.744；(c·x)/(c+x), c=0.55·600=330
+        let rb = rubber_band(100.0, 600.0);
+        assert!((rb - 76.744_186).abs() < 1e-3, "rubber={rb}");
+    }
+
+    #[test]
+    fn kick_cancels_rebound_with_continuous_velocity() {
+        let mut s = ScrollFling::new(150.0, 0.0, 100.0, 600.0, 0.0);
+        // 小速度冲量让惯性迅速停下；逐帧推进直到捕捉到回弹态。
+        s.kick(8.0, 0.0);
+        let mut hit_t = 0.0f64;
+        for i in 1..=200 {
+            let t = i as f64 * 0.016;
+            s.tick(t);
+            if s.rebound.is_some() {
+                hit_t = t;
+                break;
+            }
+        }
+        assert!(s.rebound.is_some(), "应进入回弹态: pos={}", s.pos);
+        s.kick(-30.0, hit_t); // 用户反向滚动
+        assert!(s.rebound.is_none(), "再次滚动应取消回弹");
+        assert!(s.vel < 0.0, "反向滚动速度应为负: {}", s.vel);
+    }
+}
