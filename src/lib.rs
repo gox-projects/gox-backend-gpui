@@ -10,6 +10,7 @@
 //! - gxgpui_window_draw(handle, buf, len) -> 0/错误码
 //! - gxgpui_window_close(handle)
 
+pub mod animation;
 pub mod binprotocol;
 pub mod canvas;
 pub mod delta;
@@ -19,6 +20,8 @@ pub mod gpui_app;
 pub mod image;
 pub mod mirror;
 pub mod readback;
+pub mod spring;
+pub mod sticky;
 
 use futures::channel::mpsc;
 use gpui::Size;

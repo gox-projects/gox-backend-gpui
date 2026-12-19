@@ -64,15 +64,22 @@ gox-backend/rust 一致：kind / node_id / event / text / x / y / mods）。
   （hidden/clip/scroll/visible）+ z-index（子元素按值稳定排序绘制，对齐
   rust 后端 paint.rs）+ **linear-gradient 背景**（官方 2 色标；多色标降级首尾）
   + **img 原语**（data URI 位图自解码，按 src 缓存，object-fit 对齐 rust）
-  + **line-clamp / text-overflow:ellipsis**（官方原生，对齐 rust 截断语义）。
+  + **line-clamp / text-overflow:ellipsis**（官方原生，对齐 rust 截断语义）
+  + **animation / transition 全引擎**（从 rust 后端 Animator 同源移植：cubic-bezier
+    缓动 + 物理 spring 过冲 + animation-keyframes 逐属性插值 + blink 方波；
+    每帧采样写回临时树，onTransitionStart/End、onAnimationStart/End 生命周期事件
+    经 C ABI 回投 Go；ticker 仅在有动画时持续重绘，静止零开销）
+  + **position:sticky**（滚动容器挂 ScrollHandle 追踪偏移，sticky 节点按滚动量
+    施加 relative top 补偿实现吸附，对齐 rust clamp 算法；content_y=0 近似表头场景）。
 - 平台限制（官方 gpui 0.3.0 API 硬约束，非本后端取舍）：
   - `transform`（scale/rotate/translate）：官方无元素级 transform API（仅 svg/path
     绘制带变换矩阵），普通 div 无法无损映射，暂不渲染；showcase 未依赖。
   - `letter-spacing`：官方 0.3.0 完全移除字间距字段，继承链照常解析但渲染层不应用。
   - `gradient-text` / `background-clip:text`：官方无文字渐变裁剪 API。
-  - 声明式动画全引擎（animation-keyframes / transition 逐帧插值 + 生命周期事件）：
-    官方虽有 spring 原语，但与 rust 后端 Animator 架构不同，属独立子系统，未在本轮移植。
-  - sticky、多窗口：官方支持但需独立工程，暂未接。
+  - `sticky` 自然位置精确值：保留模式布局下无法读取元素未吸附的自然坐标，
+    按 content_y=0（表头/工具栏位于滚动内容顶部）近似；中部 sticky 元素吸附
+    时机可能提前，常见吸顶场景正确。
+  - 多窗口：官方支持但需独立工程，暂未接。
 - **文本/IME 输入（已支持）**：预制 Input 的点击聚焦 + 键盘/IME 文本输入
   经 GPUI 原生 `InputHandler`（根 view 常驻 focus_handle，paint 期注册
   `handle_input`）回传——ASCII 走 key 事件字符透传，中文等 IME 上屏走

@@ -55,6 +55,44 @@ pub fn fire_event(kind: &str, node_id: &str, event: &str, x: f32, y: f32) {
     fire_event_full(kind, node_id, event, "", x, y, "", 0.0, 0.0);
 }
 
+/// 动画/过渡合成事件回投（onTransitionStart/End、onAnimationStart/End）。
+/// 字段与 rust 后端 protocol::InputEvent 的 animation/transition 构造器对齐：
+/// kind="transition"/"animation"，event=JSX 原生事件名，text 放 animation 名或
+/// property 名的兜底，并携带 animation_name/property_name/elapsed_time/pseudo_element。
+/// Go 侧 InputEvent（window.go/event.go）已按这些 snake_case 键反序列化。
+pub fn fire_anim_event(
+    kind: &str,
+    node_id: &str,
+    event: &str,
+    animation_name: &str,
+    property_name: &str,
+    elapsed: f32,
+    pseudo: &str,
+) {
+    let sink = EVENT_SINK.lock().unwrap().clone();
+    let Some((cb, ctx)) = sink else { return };
+    let obj = serde_json::json!({
+        "kind": kind,
+        "node_id": node_id,
+        "event": event,
+        "text": if animation_name.is_empty() { property_name } else { animation_name },
+        "x": 0.0,
+        "y": 0.0,
+        "mods": "",
+        "width": 0.0,
+        "height": 0.0,
+        "animation_name": animation_name,
+        "property_name": property_name,
+        "elapsed_time": elapsed,
+        "pseudo_element": pseudo,
+    });
+    let c = match CString::new(obj.to_string()) {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    cb(ctx as *mut _, c.as_ptr());
+}
+
 /// UTF-8 字节偏移 → UTF-16 code unit 偏移。
 /// 官方 gpui 0.3.0 未导出该函数（GPUI-CE 有），故在此内联等价实现，供
 /// EntityInputHandler::selected_text_range 回读 IME 文本长度使用。
@@ -239,5 +277,28 @@ mod tests {
             serde_json::from_str(&LAST_RESIZE.lock().unwrap().clone()).unwrap();
         assert_eq!(v["kind"], "ime_preedit");
         assert_eq!(v["text"], "zhong");
+    }
+
+    #[test]
+    fn anim_event_carries_full_protocol_fields() {
+        let _g = SINK_GUARD.lock().unwrap();
+        set_event_sink(resize_cb, std::ptr::null_mut());
+        fire_anim_event("transition", "42", "onTransitionEnd", "", "opacity", 0.16, "");
+        let v: serde_json::Value =
+            serde_json::from_str(&LAST_RESIZE.lock().unwrap().clone()).unwrap();
+        assert_eq!(v["kind"], "transition");
+        assert_eq!(v["node_id"], "42");
+        assert_eq!(v["event"], "onTransitionEnd");
+        assert_eq!(v["property_name"], "opacity");
+        assert!((v["elapsed_time"].as_f64().unwrap() - 0.16).abs() < 0.001);
+        assert_eq!(v["text"], "opacity"); // property 兜底到 text
+
+        fire_anim_event("animation", "7", "onAnimationEnd", "fade", "", 1.5, "::before");
+        let v: serde_json::Value =
+            serde_json::from_str(&LAST_RESIZE.lock().unwrap().clone()).unwrap();
+        assert_eq!(v["kind"], "animation");
+        assert_eq!(v["animation_name"], "fade");
+        assert_eq!(v["pseudo_element"], "::before");
+        assert_eq!(v["text"], "fade"); // animation 名兜底到 text
     }
 }

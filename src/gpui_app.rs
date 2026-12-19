@@ -19,6 +19,10 @@ use gpui::{
     Styled, StyledImage, TaskExt, TitlebarOptions, UTF16Selection, Window, WindowBounds,
     WindowOptions,
 };
+use crate::animation::{self, Animator};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
 
 /// 应用线程消息。
 pub enum FrameMsg {
@@ -37,6 +41,15 @@ pub struct FrameView {
     focus_handle: FocusHandle,
     /// 最近一次 IME 文本，供平台 IME 通过 text_for_range 回读上下文。
     ime_text: String,
+    /// 动画采样引擎：每帧把目标 props 插值写进临时树（transition / 声明式 animation）。
+    animator: Animator,
+    /// 动画时钟基准（对齐 rust 后端 Renderer.anim_origin）。
+    anim_origin: Instant,
+    /// 滚动容器 handle（按 nid）：overflow:scroll 节点挂 ScrollHandle，
+    /// sticky 后代读取最近滚动祖先的 offset 做吸附补偿。
+    scroll_handles: HashMap<u64, gpui::ScrollHandle>,
+    /// 动画 ticker 保活（drop 即停止周期 notify）。
+    _anim_ticker: Option<gpui::Task<()>>,
 }
 
 impl Render for FrameView {
@@ -72,7 +85,39 @@ impl Render for FrameView {
             );
         });
 
-        let tree = self.mirror.read(cx).root.clone();
+        let raw_tree = self.mirror.read(cx).root.clone();
+        // 动画采样：对齐 rust 后端 Renderer::prepare——按当前时间推进 Animator，
+        // 把插值值写进一棵临时树供本帧渲染（不污染常驻镜像树）。
+        // 时钟基准 anim_origin 在 FrameView 创建时归零，与 rust anim_origin 同语义。
+        let now_ms = self.anim_origin.elapsed().as_millis();
+        self.animator.set_now(now_ms);
+        let has_anim = raw_tree
+            .as_ref()
+            .map(|r| animation::tree_has_animation(r))
+            .unwrap_or(false);
+        let tree: Option<Arc<SceneNode>> = if has_anim || self.animator.is_active() {
+            raw_tree.as_ref().map(|r| {
+                let mut styled = self.animator.apply(r);
+                // 组透明度：祖先累积 alpha × 自身 opacity，写回临时树（对齐 rust）。
+                animation::apply_group_opacity(&mut styled);
+                Arc::new(styled)
+            })
+        } else {
+            raw_tree.clone()
+        };
+        // 动画合成事件（transition*/animation*）回投 Go：与 rust 后端
+        // lib.rs 的 take_anim_events → InputEvent::animation/transition 同构。
+        for ev in self.animator.take_events() {
+            crate::events::fire_anim_event(
+                ev.kind,
+                &ev.node_id,
+                ev.native,
+                &ev.name,
+                &ev.property,
+                ev.elapsed,
+                &ev.pseudo,
+            );
+        }
         // 根背景色铺满整窗（对齐 rust 后端 render.rs::apply_frame 把 root.bg
         // 作为 surface 清屏色的语义）。场景根节点可能写死 height（如 demo
         // 的 640），全屏/最大化后窗口变大，只靠根节点自身的 bg 盒子会在下方
@@ -84,7 +129,7 @@ impl Render for FrameView {
             .and_then(crate::canvas::color_rgba)
             .unwrap_or(0x0b10_20ff);
         let scene = match tree {
-            Some(root) => render_node(&root, TextInherit::default(), cx),
+            Some(root) => render_node(&root, TextInherit::default(), cx, &mut self.scroll_handles, 0.0),
             None => div().into_any_element(),
         };
         // 窗口级键盘监听：不能在 render() 里调 window.on_key_event——该 API 只能在
@@ -407,7 +452,13 @@ fn flat_children(n: &SceneNode) -> Vec<&SceneNode> {
 
 /// 场景树 → GPUI 元素映射（v1 子集：div 布局/背景/圆角/内边距/gap/flex 对齐
 /// + 文本 + click 事件）。未识别属性静默忽略，跟随 GoX 其余后端的容错口径。
-fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> AnyElement {
+fn render_node(
+    n: &SceneNode,
+    inh: TextInherit,
+    cx: &mut Context<FrameView>,
+    scrolls: &mut HashMap<u64, gpui::ScrollHandle>,
+    scroll_y: f32,
+) -> AnyElement {
     // Fragment：透明包装，理论上已被 flat_children 展开；直接递归兜底。
     if n.typ == NodeType::Fragment {
         let my = inherit_from(n, inh);
@@ -416,7 +467,7 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         let mut wrapper = div().flex();
         wrapper.style().flex_direction = Some(flex_direction(n));
         for c in flat_children(n) {
-            wrapper = wrapper.child(render_node(c, my, cx));
+            wrapper = wrapper.child(render_node(c, my, cx, &mut *scrolls, scroll_y));
         }
         return wrapper.into_any_element();
     }
@@ -751,9 +802,28 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
         st.inset.left = Some(zero);
         st.inset.right = Some(zero);
     }
+    // CSS position:sticky：GPUI 无原生 sticky，用 relative inset 补偿滚动偏移实现。
+    // 滚动容器（overflow:scroll）递归 children 时把自己的 ScrollHandle.offset().y
+    // 作为 scroll_y 传下来；这里把 sticky 节点相对下移 scroll_y，抵消容器内容上移，
+    // 视觉上吸附在视口顶部。sticky_top_delta 负责边界（未越界时不补偿，随内容正常滚动）。
+    // 近似：content_y=0（假设 sticky 元素位于滚动内容顶部，即最常见的表头/工具栏场景）。
+    let is_sticky = n
+        .prop("position")
+        .map(|s| s.trim().eq_ignore_ascii_case("sticky"))
+        .unwrap_or(false);
+    let sticky_top = if is_sticky && scroll_y > 0.0 {
+        let top = n.px("top");
+        let bottom = n.px("bottom");
+        let elem_h = n.px("height").unwrap_or(0.0);
+        let delta = crate::sticky::sticky_top_delta(scroll_y, 0.0, top, bottom, f32::NAN, elem_h);
+        Some(delta)
+    } else {
+        None
+    };
+
     // inset：top/right/bottom/left（可为负，如勾标记 top:-2）。
     for (k, v) in [
-        ("top", n.px("top")),
+        ("top", sticky_top.or_else(|| n.px("top"))),
         ("right", n.px("right")),
         ("bottom", n.px("bottom")),
         ("left", n.px("left")),
@@ -810,8 +880,15 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
     // flat_children 先展开 Fragment（透明包装），与 rust 端口径一致。
     let mut kids = flat_children(n);
     kids.sort_by_key(|c| z_index_of(c));
+    // overflow:scroll 容器：取/建跨帧 ScrollHandle 并 track，递归 children 时把
+    // 自己的垂直滚动偏移传下去，供 sticky 后代计算吸附补偿。
+    let mut child_scroll_y = scroll_y;
+    if overflow_scroll {
+        let handle = scrolls.entry(n.nid).or_insert_with(gpui::ScrollHandle::new).clone();
+        child_scroll_y = f32::from(handle.offset().y);
+    }
     for c in kids {
-        el = el.child(render_node(c, my, cx));
+        el = el.child(render_node(c, my, cx, &mut *scrolls, child_scroll_y));
     }
     // click 事件：节点声明了任意交互事件（onClick/onTap/onInput…）→ 挂 stateful
     // id + on_click，命中测试交给 GPUI（这正是相对自研 hit 的简化点）。事件名
@@ -833,7 +910,14 @@ fn render_node(n: &SceneNode, inh: TextInherit, cx: &mut Context<FrameView>) -> 
             .first()
             .cloned()
             .unwrap_or_else(|| "onClick".to_string());
-        let el = el.id(ElementId::Name(SharedString::from(format!("n{}", nid))));
+        let mut el = el.id(ElementId::Name(SharedString::from(format!("n{}", nid))));
+        // overflow:scroll 容器 track ScrollHandle：让 sticky 后代能读滚动偏移，
+        // 同时与 element id 一起跨帧保留滚动位置。
+        if overflow_scroll {
+            if let Some(handle) = scrolls.get(&nid).cloned() {
+                el = el.track_scroll(&handle);
+            }
+        }
         if has_events && !pe_none {
             el.on_click(cx.listener(move |_this, ev: &ClickEvent, _window, _cx| {
                 // 官方 gpui 0.3.0：ClickEvent 是枚举（Mouse/Keyboard/Touch）。
@@ -1107,6 +1191,10 @@ fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver
                         _resize_sub: None,
                         focus_handle: cx.focus_handle(),
                         ime_text: String::new(),
+                        animator: Animator::new(),
+                        anim_origin: Instant::now(),
+                        scroll_handles: HashMap::new(),
+                        _anim_ticker: None,
                     });
                     // 根 view 常驻聚焦：GX 自绘输入框不占 GPUI 原生焦点，须主动
                     // focus 才能让平台把 IME commit/preedit 送进 InputHandler。
@@ -1131,6 +1219,33 @@ fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver
                         });
                         this._resize_sub = Some(sub);
                     });
+                    // 动画 ticker：GPUI 是保留模式，transition/声明式动画需逐帧采样。
+                    // 每 ~16ms 检查镜像树是否声明动画或 Animator 仍有活跃过渡，
+                    // 是则 notify 触发下一帧 render（render 内做采样 + 事件回投）。
+                    // WeakEntity 升级失败（窗口关闭）即退出；Task 存入 view 保活。
+                    let weak = view.downgrade();
+                    let ticker = cx.spawn(async move |cx: &mut AsyncApp| {
+                        loop {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(16))
+                                .await;
+                            let Some(view) = weak.upgrade() else { break };
+                            let need = cx.read_entity(&view, |this, cx| {
+                                let tree_anim = this
+                                    .mirror
+                                    .read(cx)
+                                    .root
+                                    .as_ref()
+                                    .map(|r| animation::tree_has_animation(r))
+                                    .unwrap_or(false);
+                                tree_anim || this.animator.is_active()
+                            });
+                            if need {
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            }
+                        }
+                    });
+                    view.update(cx, |this, _cx| this._anim_ticker = Some(ticker));
                     view
                 },
             )

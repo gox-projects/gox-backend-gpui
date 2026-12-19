@@ -1,0 +1,182 @@
+//! 物理弹簧动效引擎（从 gox-backend/rust/rust/src/spring.rs 移植）。
+//! 语义逐行对齐 gox-core/runtime/scene/spring.go，保证 Skia(Go) / Web(Go) /
+//! Rust / GPUI 四端用同一套解析解采样，逐字节一致。
+//!
+//! 物理模型：m·x'' + c·x' + k·(x - target) = 0
+//!   ω0 = √(k/m)，ζ = c/(2√(k·m))
+//! 用解析解（非数值积分）以支持任意时刻打断并从当前速度连续续接。
+
+/// 物理弹簧参数。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpringSpec {
+    pub stiffness: f32,
+    pub damping: f32,
+    pub mass: f32,
+}
+
+impl SpringSpec {
+    pub fn valid(self) -> bool {
+        self.stiffness > 0.0 && self.damping >= 0.0 && self.mass > 0.0
+    }
+    fn omega0(self) -> f32 {
+        (self.stiffness / self.mass).sqrt()
+    }
+    fn zeta(self) -> f32 {
+        self.damping / (2.0 * (self.stiffness * self.mass).sqrt())
+    }
+}
+
+/// 预设对齐 apple_theme.gx 的 Spring{Smooth,Snappy,Bouncy}。
+pub fn preset(name: &str) -> Option<SpringSpec> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "smooth" => Some(SpringSpec { stiffness: 100.0, damping: 20.0, mass: 1.0 }),
+        "snappy" => Some(SpringSpec { stiffness: 225.0, damping: 21.0, mass: 1.0 }),
+        "bouncy" => Some(SpringSpec { stiffness: 169.0, damping: 11.7, mass: 1.0 }),
+        _ => None,
+    }
+}
+
+/// 解析弹簧描述串：预设名 / spring(...) / spring(k,c,m)。非法返回 None。
+pub fn parse(input: &str) -> Option<SpringSpec> {
+    let raw = input.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    let inner = if raw.starts_with("spring(") && raw.ends_with(')') {
+        raw[7..raw.len() - 1].trim()
+    } else {
+        raw.as_str()
+    };
+    if let Some(s) = preset(inner) {
+        return Some(s);
+    }
+    let parts: Vec<&str> = inner.split(',').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    let mut nums = [0.0f32; 3];
+    for (i, p) in parts.iter().enumerate() {
+        nums[i] = p.trim().parse::<f32>().ok()?;
+    }
+    let spec = SpringSpec {
+        stiffness: nums[0],
+        damping: nums[1],
+        mass: if parts.len() == 3 { nums[2] } else { 1.0 },
+    };
+    if spec.valid() {
+        Some(spec)
+    } else {
+        None
+    }
+}
+
+/// 一次弹簧运动的连续状态。
+#[derive(Clone, Copy, Debug)]
+pub struct SpringMotion {
+    spec: SpringSpec,
+    from: f32,
+    target: f32,
+    v0: f32,
+    start_s: f64,
+}
+
+impl SpringMotion {
+    pub fn new(spec: SpringSpec, from: f32, target: f32, v0: f32, start_s: f64) -> Self {
+        let spec = if spec.valid() { spec } else { preset("smooth").unwrap() };
+        SpringMotion { spec, from, target, v0, start_s }
+    }
+
+    /// 任意时刻重定向：以当前位置为起点、当前速度为初速，保证速度连续。
+    pub fn retarget(&self, new_target: f32, now_s: f64) -> Self {
+        let (pos, vel, _) = self.sample(now_s);
+        SpringMotion::new(self.spec, pos, new_target, vel, now_s)
+    }
+
+    /// 解析解采样，返回 (位置, 速度, 已静止)。与 Go 版 scene.SpringMotion.Sample 对等。
+    pub fn sample(&self, now_s: f64) -> (f32, f32, bool) {
+        let mut t = now_s - self.start_s;
+        if t < 0.0 {
+            t = 0.0;
+        }
+        let omega = self.spec.omega0();
+        let zeta = self.spec.zeta();
+        let u0 = self.from - self.target;
+        let v0 = self.v0;
+        let (u, du): (f32, f32);
+        const EPS: f32 = 1e-6;
+        if zeta < 1.0 - EPS {
+            // 欠阻尼
+            let wd = omega * (1.0 - zeta * zeta).sqrt();
+            let a = zeta * omega;
+            let b = (v0 + a * u0) / wd;
+            let env = (-a as f64 * t).exp() as f32;
+            let (c, s) = ((wd as f64 * t).cos() as f32, (wd as f64 * t).sin() as f32);
+            u = env * (u0 * c + b * s);
+            du = env * (v0 * c + (-a * b - u0 * wd) * s);
+        } else if zeta > 1.0 + EPS {
+            // 过阻尼
+            let root = (zeta * zeta - 1.0).sqrt();
+            let r1 = -omega * (zeta - root);
+            let r2 = -omega * (zeta + root);
+            let den = r1 - r2;
+            let c1 = (v0 - r2 * u0) / den;
+            let c2 = (u0 * r1 - v0) / den;
+            let e1 = (r1 as f64 * t).exp() as f32;
+            let e2 = (r2 as f64 * t).exp() as f32;
+            u = c1 * e1 + c2 * e2;
+            du = r1 * c1 * e1 + r2 * c2 * e2;
+        } else {
+            // 临界阻尼
+            let c = v0 + omega * u0;
+            let env = (-omega as f64 * t).exp() as f32;
+            u = (u0 + c * t as f32) * env;
+            du = (c - omega * (u0 + c * t as f32)) * env;
+        }
+        let scale = u0.abs().max(1.0);
+        let eps = 1e-4 * scale;
+        if u.abs() <= eps && du.abs() <= eps {
+            (self.target, 0.0, true)
+        } else {
+            (self.target + u, du, false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_and_parse() {
+        assert_eq!(preset("smooth"), Some(SpringSpec { stiffness: 100.0, damping: 20.0, mass: 1.0 }));
+        let s = parse("spring(180,18,1)").unwrap();
+        assert_eq!((s.stiffness, s.damping, s.mass), (180.0, 18.0, 1.0));
+        assert!(parse("spring(0,18)").is_none());
+        assert!(parse("nope").is_none());
+    }
+
+    #[test]
+    fn damped_regimes_and_convergence() {
+        for spec in [
+            SpringSpec { stiffness: 169.0, damping: 6.0, mass: 1.0 },
+            SpringSpec { stiffness: 100.0, damping: 20.0, mass: 1.0 },
+            SpringSpec { stiffness: 100.0, damping: 40.0, mass: 1.0 },
+        ] {
+            let m = SpringMotion::new(spec, 0.0, 1.0, 0.0, 0.0);
+            let (pos, vel, settled) = m.sample(5.0);
+            assert!(settled, "spec={:?} 未收敛", spec);
+            assert!((pos - 1.0).abs() < 1e-3 && vel.abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn interruptible_velocity_continuity() {
+        let spec = preset("snappy").unwrap();
+        let m = SpringMotion::new(spec, 0.0, 1.0, 0.0, 0.0);
+        let (p1, v1, _) = m.sample(0.12);
+        let m2 = m.retarget(-0.5, 0.12);
+        let (p2, v2, _) = m2.sample(0.12);
+        assert!((p1 - p2).abs() < 1e-6, "位置不连续 {} {}", p1, p2);
+        assert!((v1 - v2).abs() < 1e-6, "速度不连续 {} {}", p1, p2);
+    }
+}
