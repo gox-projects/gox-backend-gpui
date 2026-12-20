@@ -696,17 +696,50 @@ fn render_node(
     }
 
     let my = inherit_from(n, inh);
-    // canvas 矢量节点（图标/画布/spinner）：Host 把 SVG 解析成 JSON 指令放进
-    // Props["canvas-ops"]，这里在 GPUI paint 阶段逐条绘制（坐标相对节点左上
-    // 角）。尺寸取 width/height 属性；canvas 节点无子节点。
+    // canvas 节点（图标/画布/spinner）：三档分流，对齐 rust 后端 canvas 协议：
+    //   1) Props["canvas-cmds"] 非空 → v2 位图命令流（持久 Pixmap + 变换/混合/局部擦除），
+    //      经 tiny-skia 执行 → BGRA → RenderImage → 官方 img 元素渲染；
+    //   2) Props["canvas-ops"] 含 "clear" → v1 矢量重放无 BlendMode::Clear，改把 v1 ops
+    //      转成 v2 cmds 走位图流，保证局部擦除逐值对齐 paint_clear；
+    //   3) 其余 v1 ops → GPUI paint 阶段矢量重放（rect/circle/line/path，清晰、零位图）。
+    // 尺寸取 width/height 属性；canvas 节点无子节点。
     if n.kind.eq_ignore_ascii_case("canvas") {
+        let cmds_json = n.prop("canvas-cmds").unwrap_or("").to_string();
         let ops_json = n.prop("canvas-ops").unwrap_or("").to_string();
         let (cw, ch) = (
             n.px("width").unwrap_or(24.0),
             n.px("height").unwrap_or(24.0),
         );
+        let nid_key = format!("c{}", n.nid);
+        let (wu, hu) = (cw.max(1.0) as u32, ch.max(1.0) as u32);
+
+        // 档 1/2：位图流（v2 命令 或 含 clear 的 v1）。
+        let bitmap_cmds = if !cmds_json.is_empty() {
+            Some(crate::canvas_bitmap::decode(&cmds_json))
+        } else {
+            let ops = crate::canvas::decode(&ops_json);
+            if crate::canvas::has_clear_op(&ops) {
+                let converted = crate::canvas::v1_ops_to_cmds_json(&ops);
+                Some(crate::canvas_bitmap::decode(&converted))
+            } else {
+                None
+            }
+        };
+        if let Some(cmds) = bitmap_cmds {
+            if !cmds.is_empty() {
+                if let Some(render) = crate::canvas_bitmap::render_image(&nid_key, &cmds, wu, hu) {
+                    return gpui::img(gpui::ImageSource::Render(render))
+                        .object_fit(gpui::ObjectFit::Fill)
+                        .w(px(cw))
+                        .h(px(ch))
+                        .into_any_element();
+                }
+            }
+        }
+
+        // 档 3：v1 矢量重放（原路径不变）。
         if ops_json.is_empty() {
-            return div().into_any_element();
+            return div().w(px(cw)).h(px(ch)).into_any_element();
         }
         return gpui_canvas(
             |_bounds, _window, _cx| (),

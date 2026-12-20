@@ -60,7 +60,10 @@ gox-backend/rust 一致：kind / node_id / event / text / x / y / mods）。
   对齐）+ 文本（字号/颜色/字重/行高）+ click 事件 + box-shadow（GPUI 原生
   高斯阴影，苹果主题卡片/浮层对齐 Web/Rust）+ border/border-color/
   border-width + opacity + position:absolute/inset（checkbox 勾、Switch 滑块）
-  + canvas-ops 矢量绘制（图标/SVG path，对齐 rust 后端）+ overflow
+  + **canvas 全协议对齐**（v1 `canvas-ops` 矢量绘制图标/SVG path + **v1 `clear`
+    局部擦除** + **v2 `canvas-cmds` 位图命令流**：同源移植 tiny-skia 0.11 持久
+    Pixmap 执行器，支持 clearRect/变换矩阵/globalAlpha/混合模式/增量游标，
+    BGRA→RenderImage 渲染；含 clear 的 v1 自动转位图流真擦除）+ overflow
   （hidden/clip/scroll/visible）+ z-index（子元素按值稳定排序绘制，对齐
   rust 后端 paint.rs）+ **linear-gradient 背景**（官方 2 色标；多色标降级首尾）
   + **img 原语**（data URI 位图自解码，按 src 缓存，object-fit 对齐 rust）

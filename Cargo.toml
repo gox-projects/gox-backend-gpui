@@ -20,6 +20,11 @@ futures = "0.3"
 image = "0.25"
 base64 = "0.23"
 smallvec = "1"
+# canvas v2 位图命令流执行器：与 gox-backend/rust 后端同源 tiny-skia 0.11，
+# 保证 clearRect/混合/变换/增量像素逐值对齐；0.12 是 gpui 的 tiny-skia-path
+# 传递依赖（仅 path 类型，不含光栅化），两者版本不同但互不冲突。
+tiny-skia = "0.11"
+serde = { version = "1", features = ["derive"] }
 # native-window 像素回读：X11 XGetImage 抓真实窗口像素（非 GPU framebuffer readback）。
 # x11 crate 已由 gpui_platform(x11 feature) 间接引入，此处显式声明以锁定 API。
 x11 = { version = "2.21", features = ["xlib"] }

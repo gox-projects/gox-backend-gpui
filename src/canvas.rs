@@ -655,9 +655,163 @@ fn read_num(cs: &[char], start: usize) -> (f32, usize) {
     (s.parse::<f32>().unwrap_or(0.0), j)
 }
 
+/// v1 ops 是否含局部擦除 `clear`。GPUI 矢量重放无 BlendMode::Clear quad，
+/// 含 clear 的 canvas 必须改走 v2 位图流（tiny-skia Clear）才能真擦除，
+/// 与 rust 后端 paint_clear 语义逐值对齐。
+pub fn has_clear_op(ops: &[CanvasOp]) -> bool {
+    ops.iter().any(|op| op.op == "clear")
+}
+
+/// 把 v1 ops 转成 v2 位图命令流的 JSON 串（供 canvas_bitmap::decode 解析）。
+/// 这样含 clear 的 v1 canvas 能复用 tiny-skia 的 BlendMode::Clear 真擦除，
+/// 而非矢量重放的无操作降级。
+///
+/// 几何映射（与 rust 后端同源）：
+/// - rect(fill/stroke) → fillRect/strokeRect（含圆角 radius）
+/// - circle → 四点贝塞尔 SVG path（k=0.5522847498）→ fill/stroke
+/// - line → "M x1 y1 L x2 y2" path → stroke
+/// - path → 原样 d → fill/stroke
+/// - clear → clearRect
+fn v1_op_to_cmds(op: &CanvasOp) -> Vec<serde_json::Value> {
+    let ident = serde_json::json!({"a": 1.0, "d": 1.0});
+    let base = |kind: &str| serde_json::json!({
+        "op": kind, "m": ident, "alpha": 1.0, "composite": "source-over"
+    });
+    let mut out = Vec::new();
+    match op.op.as_str() {
+        "rect" => {
+            if op.w <= 0.0 || op.h <= 0.0 {
+                return out;
+            }
+            if color_rgba(&op.fill).is_some() {
+                let mut c = base("fillRect");
+                c["x"] = serde_json::json!(op.x);
+                c["y"] = serde_json::json!(op.y);
+                c["w"] = serde_json::json!(op.w);
+                c["h"] = serde_json::json!(op.h);
+                c["radius"] = serde_json::json!(op.radius);
+                c["fill"] = serde_json::json!(op.fill);
+                out.push(c);
+            }
+            if op.stroke_width > 0.0 && color_rgba(&op.stroke).is_some() {
+                let mut c = base("strokeRect");
+                c["x"] = serde_json::json!(op.x);
+                c["y"] = serde_json::json!(op.y);
+                c["w"] = serde_json::json!(op.w);
+                c["h"] = serde_json::json!(op.h);
+                c["radius"] = serde_json::json!(op.radius);
+                c["stroke"] = serde_json::json!(op.stroke);
+                c["line-width"] = serde_json::json!(op.stroke_width);
+                out.push(c);
+            }
+        }
+        "circle" => {
+            if op.r <= 0.0 {
+                return out;
+            }
+            let k = 0.5522847498f32 * op.r;
+            let (cx, cy, r) = (op.cx, op.cy, op.r);
+            // 四点贝塞尔圆（与 circle_path 同几何），绝对坐标。
+            let d = format!(
+                "M {cx_p} {cy} C {cx} {cy_pr} {cx_pk} {cy_pr} {cx_pr} {cy} \
+                 C {cx_mk} {cy_pr} {cx_mr} {cy_pk} {cx_mr} {cy} \
+                 C {cx_mr} {cy_mk} {cx_mk} {cy_mr} {cx} {cy_mr} \
+                 C {cx_pk} {cy_mr} {cx} {cy_mk} {cx_p} {cy} Z",
+                cx_p = cx + r, cy = cy, cx = cx, cy_pr = cy + r,
+                cx_pk = cx + k, cx_pr = cx + r, cx_mk = cx - k,
+                cx_mr = cx - r, cy_pk = cy + k, cy_mk = cy - k, cy_mr = cy - r,
+            );
+            if color_rgba(&op.fill).is_some() {
+                let mut c = base("fill");
+                c["d"] = serde_json::json!(d);
+                c["fill"] = serde_json::json!(op.fill);
+                out.push(c);
+            }
+            if op.stroke_width > 0.0 && color_rgba(&op.stroke).is_some() {
+                let mut c = base("stroke");
+                c["d"] = serde_json::json!(d);
+                c["stroke"] = serde_json::json!(op.stroke);
+                c["line-width"] = serde_json::json!(op.stroke_width);
+                out.push(c);
+            }
+        }
+        "line" => {
+            if op.stroke_width > 0.0 && color_rgba(&op.stroke).is_some() {
+                let mut c = base("stroke");
+                c["d"] = serde_json::json!(format!(
+                    "M {} {} L {} {}", op.x1, op.y1, op.x2, op.y2
+                ));
+                c["stroke"] = serde_json::json!(op.stroke);
+                c["line-width"] = serde_json::json!(op.stroke_width);
+                out.push(c);
+            }
+        }
+        "path" => {
+            if op.d.is_empty() {
+                return out;
+            }
+            if color_rgba(&op.fill).is_some() {
+                let mut c = base("fill");
+                c["d"] = serde_json::json!(op.d);
+                c["fill"] = serde_json::json!(op.fill);
+                out.push(c);
+            }
+            if op.stroke_width > 0.0 && color_rgba(&op.stroke).is_some() {
+                let mut c = base("stroke");
+                c["d"] = serde_json::json!(op.d);
+                c["stroke"] = serde_json::json!(op.stroke);
+                c["line-width"] = serde_json::json!(op.stroke_width);
+                out.push(c);
+            }
+        }
+        "clear" => {
+            if op.w > 0.0 && op.h > 0.0 {
+                let mut c = base("clearRect");
+                c["x"] = serde_json::json!(op.x);
+                c["y"] = serde_json::json!(op.y);
+                c["w"] = serde_json::json!(op.w);
+                c["h"] = serde_json::json!(op.h);
+                out.push(c);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// 把 v1 ops 整体转成 v2 位图命令流 JSON（仅供含 clear 的 canvas 走位图流）。
+pub fn v1_ops_to_cmds_json(ops: &[CanvasOp]) -> String {
+    let arr: Vec<serde_json::Value> = ops.iter().flat_map(v1_op_to_cmds).collect();
+    serde_json::Value::Array(arr).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v1_clear_detection_and_conversion() {
+        let ops = decode(
+            r##"[{"op":"rect","x":0,"y":0,"w":20,"h":10,"fill":"#c0392b"},{"op":"clear","x":0,"y":0,"w":10,"h":10}]"##,
+        );
+        assert!(has_clear_op(&ops), "应检测到 v1 clear");
+        let json = v1_ops_to_cmds_json(&ops);
+        let cmds = crate::canvas_bitmap::decode(&json);
+        assert_eq!(cmds.len(), 2, "rect→fillRect + clear→clearRect");
+        assert_eq!(cmds[0].op, "fillRect");
+        assert_eq!(cmds[1].op, "clearRect");
+        // 真跑位图流：左半擦除、右半保留。
+        let (_, _, px, _) = crate::canvas_bitmap::surface_bgra("test_v1_convert", &cmds, 20, 10).unwrap();
+        assert_eq!(px[(2 * 20 + 2) * 4 + 3], 0, "clear 区域应擦为透明");
+        assert!(px[(2 * 20 + 15) * 4 + 3] > 0, "clear 之外应保留");
+        crate::canvas_bitmap::release("test_v1_convert");
+    }
+
+    #[test]
+    fn no_clear_not_detected() {
+        let ops = decode(r##"[{"op":"rect","x":0,"y":0,"w":20,"h":10,"fill":"#c0392b"}]"##);
+        assert!(!has_clear_op(&ops), "无 clear 的矢量图标不应误判");
+    }
 
     #[test]
     fn gear_multi_subpath_stroke_bounds() {

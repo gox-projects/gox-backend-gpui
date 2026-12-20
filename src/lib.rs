@@ -13,6 +13,7 @@
 pub mod animation;
 pub mod binprotocol;
 pub mod canvas;
+pub mod canvas_bitmap;
 pub mod delta;
 pub mod events;
 pub mod frame;
