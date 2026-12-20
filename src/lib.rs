@@ -22,6 +22,7 @@ pub mod image;
 pub mod mirror;
 pub mod readback;
 pub mod scroll_physics;
+pub mod scrollbar;
 pub mod spring;
 pub mod sticky;
 

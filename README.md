@@ -78,6 +78,11 @@ gox-backend/rust 一致：kind / node_id / event / text / x / y / mods）。
   + **长按 / 轻扫手势**（同源移植 `gesture.rs`：驻留 ≥500ms 发 onLongPress、
     位移 ≥24px 按主轴发 onSwipe，含方向+位移，与 drag 互斥；元素级 down 记命中节点、
     ticker tick 判长按、up 发轻扫，经 C ABI 回投 Go）
+  + **苹果风格滚动条**（同源移植 rust 后端 `scrollbar_geometry` + `scrollbar_target_alpha`：
+    track 宽 8px、thumb 最小 32px、圆角半透明灰、贴容器右内侧 overlay 不占布局；
+    用官方 `canvas` 从 ScrollHandle 读容器稳定坐标绘制，thumb 不随内容滚动；
+    滚动后 1.2s 保持、1.2~1.7s 线性淡出、之后隐藏；Xvfb 真机像素 E2E 验证滚动前后
+    灰像素 0→420。`scrollbar.rs` 4 个单测与 rust 逐值对齐）
 - 平台限制（官方 gpui 0.3.0 API 硬约束，非本后端取舍）：
   - `transform`（scale/rotate/translate）：官方无元素级 transform API（仅 svg/path
     绘制带变换矩阵），普通 div 无法无损映射，暂不渲染；showcase 未依赖。

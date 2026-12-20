@@ -23,8 +23,9 @@ use crate::animation::{self, Animator};
 use crate::gesture::{GestureMachine, GestureSignal, SwipeDir};
 use crate::scroll_physics::ScrollFling;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 应用线程消息。
 pub enum FrameMsg {
@@ -53,6 +54,11 @@ pub struct FrameView {
     /// 滚动惯性状态（按 nid）：窗口级捕获滚轮 delta 注入 kick，
     /// ticker 每帧 tick 写回 ScrollHandle::set_offset（含橡皮筋压缩 + 回弹）。
     scroll_flings: HashMap<u64, ScrollFling>,
+    /// 滚动条透明度（f32 bits，ticker 每帧按 idle 算 target 写回；canvas paint
+    /// 闭包经 Arc 共享读取，画苹果风格圆角 thumb）。
+    scrollbar_alpha: Arc<AtomicU32>,
+    /// 最近一次滚动活动时刻（算 idle 淡出，对齐 rust scrollbar idle_ms）。
+    scroll_last_active: Instant,
     /// 长按/轻扫手势状态机：元素级 pointer_down 记命中节点，窗口级
     /// move/up 喂位置，ticker 里 tick 发长按、up 发轻扫。
     gesture: GestureMachine,
@@ -171,7 +177,14 @@ impl Render for FrameView {
             .and_then(crate::canvas::color_rgba)
             .unwrap_or(0x0b10_20ff);
         let scene = match tree {
-            Some(root) => render_node(&root, TextInherit::default(), cx, &mut self.scroll_handles, 0.0),
+            Some(root) => render_node(
+                &root,
+                TextInherit::default(),
+                cx,
+                &mut self.scroll_handles,
+                0.0,
+                &self.scrollbar_alpha,
+            ),
             None => div().into_any_element(),
         };
         // 窗口级键盘监听：不能在 render() 里调 window.on_key_event——该 API 只能在
@@ -302,6 +315,10 @@ impl FrameView {
         // 即时跟手：kick 后立刻写回显示值（含橡皮筋压缩），不等下一 tick。
         let display = fling.tick(now_s);
         handle.set_offset(gpui::point(px(0.0), px(-display)));
+        // 滚动活动：重置滚动条 idle 计时并显示滚动条（对齐 rust 后端 activity）。
+        self.scroll_last_active = Instant::now();
+        self.scrollbar_alpha
+            .store(1.0f32.to_bits(), Ordering::Relaxed);
         true
     }
 
@@ -326,6 +343,25 @@ impl FrameView {
             }
         }
         !self.scroll_flings.is_empty()
+    }
+
+    /// 滚动条淡入淡出每帧推进（对齐 rust render.rs::scrollbar_target_alpha）。
+    /// 任一滚动容器内容溢出即 has_bar；滚动后 idle 1.2s 保持、1.2~1.7s 淡出、
+    /// 之后归零。返回本帧 alpha 是否变化（供 ticker 决定 notify）。
+    fn tick_scrollbar(&mut self) -> bool {
+        let has_bar = self.scroll_handles.values().any(|h| {
+            f32::from(h.max_offset().y) > 0.5 || f32::from(h.offset().y).abs() > 0.5
+        });
+        let idle_ms = self.scroll_last_active.elapsed().as_millis();
+        let target = crate::scrollbar::target_alpha(idle_ms, has_bar);
+        let old = f32::from_bits(self.scrollbar_alpha.load(Ordering::Relaxed));
+        if (target - old).abs() > 0.001 {
+            self.scrollbar_alpha
+                .store(target.to_bits(), Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
     }
 
     /// 手势长按每帧判定：ticker 调用，产出的信号回投 wire。
@@ -610,6 +646,7 @@ fn render_node(
     cx: &mut Context<FrameView>,
     scrolls: &mut HashMap<u64, gpui::ScrollHandle>,
     scroll_y: f32,
+    bar_alpha: &Arc<AtomicU32>,
 ) -> AnyElement {
     // Fragment：透明包装，理论上已被 flat_children 展开；直接递归兜底。
     if n.typ == NodeType::Fragment {
@@ -619,7 +656,7 @@ fn render_node(
         let mut wrapper = div().flex();
         wrapper.style().flex_direction = Some(flex_direction(n));
         for c in flat_children(n) {
-            wrapper = wrapper.child(render_node(c, my, cx, &mut *scrolls, scroll_y));
+            wrapper = wrapper.child(render_node(c, my, cx, &mut *scrolls, scroll_y, bar_alpha));
         }
         return wrapper.into_any_element();
     }
@@ -1040,7 +1077,64 @@ fn render_node(
         child_scroll_y = f32::from(handle.offset().y);
     }
     for c in kids {
-        el = el.child(render_node(c, my, cx, &mut *scrolls, child_scroll_y));
+        el = el.child(render_node(c, my, cx, &mut *scrolls, child_scroll_y, bar_alpha));
+    }
+    // 苹果风格滚动条 thumb：用 canvas 画在容器右内侧（overlay，不占布局）。
+    // 关键：canvas 作为滚动容器的子元素会被 with_element_offset 平移，故 paint
+    // 闭包忽略传入的 canvas bounds，改从 ScrollHandle 读容器稳定坐标 + 当前
+    // offset/max_offset 算绝对坐标，thumb 钉在右内侧不随内容滚动（对齐 rust
+    // paint.rs::scrollbar_geometry + render.rs 的 overlay 绘制）。
+    if overflow_scroll {
+        if let Some(handle) = scrolls.get(&n.nid).cloned() {
+            let alpha_cell = bar_alpha.clone();
+            el = el.child(
+                gpui_canvas(
+                    move |_bounds, _window, _cx| handle.clone(),
+                    move |_bounds, handle, window, _cx| {
+                        let alpha = f32::from_bits(alpha_cell.load(Ordering::Relaxed));
+                        if alpha <= 0.01 {
+                            return;
+                        }
+                        let b = handle.bounds();
+                        let ch = f32::from(b.size.height);
+                        let cw = f32::from(b.size.width);
+                        let cx0 = f32::from(b.left());
+                        let cy0 = f32::from(b.top());
+                        // scroll-top（向下为正）= -offset.y；内容高 = 视口 + max_offset。
+                        let scroll_top = -f32::from(handle.offset().y);
+                        let max_off = f32::from(handle.max_offset().y).max(0.0);
+                        let content_h = ch + max_off;
+                        if let Some(sb) = crate::scrollbar::geometry(
+                            cx0, cy0, cw, ch, content_h, scroll_top, alpha,
+                        ) {
+                            let a = (sb.alpha * 0.55 * 255.0) as u8;
+                            window.paint_quad(
+                                gpui::fill(
+                                    gpui::Bounds {
+                                        origin: point(px(sb.x), px(sb.thumb_y)),
+                                        size: Size::new(
+                                            px(crate::scrollbar::SB_TRACK_W),
+                                            px(sb.thumb_h),
+                                        ),
+                                    },
+                                    gpui::Rgba {
+                                        r: 120.0 / 255.0,
+                                        g: 120.0 / 255.0,
+                                        b: 128.0 / 255.0,
+                                        a: a as f32 / 255.0,
+                                    },
+                                )
+                                .corner_radii(px(crate::scrollbar::SB_TRACK_W * 0.5)),
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        }
     }
     // click 事件：节点声明了任意交互事件（onClick/onTap/onInput…）→ 挂 stateful
     // id + on_click，命中测试交给 GPUI（这正是相对自研 hit 的简化点）。事件名
@@ -1362,6 +1456,10 @@ fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver
                         anim_origin: Instant::now(),
                         scroll_handles: HashMap::new(),
                         scroll_flings: HashMap::new(),
+                        scrollbar_alpha: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+                        // 初始设为很久以前 → 首帧 alpha=0（滚动条隐藏，对齐 rust
+                        // 后端 scrollbar_alpha 初始 0）；只有实际滚动才显示。
+                        scroll_last_active: Instant::now() - Duration::from_secs(10),
                         gesture: GestureMachine::new(),
                         motion_origin: Instant::now(),
                         _anim_ticker: None,
@@ -1404,6 +1502,7 @@ fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver
                             // 手势长按判定（回投事件），并汇总是否需要下一帧重绘。
                             let need = view.update(cx, |this, cx| {
                                 let scroll_moved = this.tick_scroll_flings();
+                                let bar_alpha_changed = this.tick_scrollbar();
                                 this.tick_gesture();
                                 let gesture_armed = this.gesture.is_armed();
                                 let tree_anim = this
@@ -1416,6 +1515,7 @@ fn run_app_inner(title: String, size: Size<f32>, mut rx: mpsc::UnboundedReceiver
                                 tree_anim
                                     || this.animator.is_active()
                                     || scroll_moved
+                                    || bar_alpha_changed
                                     || gesture_armed
                             });
                             if need {
