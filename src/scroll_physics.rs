@@ -22,9 +22,26 @@ pub struct FlingMotion {
 pub const DEFAULT_FLING_TAU: f32 = 0.33;
 const FLING_STOP_VEL: f32 = 8.0;
 
+/// f64::expm1 的等价实现（Rust stable 标准库无内建 expm1，对齐 Go math.Expm1）。
+/// 入参 x=-t/tau<=0：|x| 小时用泰勒展开避免 exp(x)-1 的灾难性抵消，大 |x| 时
+/// exp(x)-1 平滑无抵消问题。
+#[inline]
+fn expm1(x: f64) -> f64 {
+    if x.abs() < 1e-4 {
+        x + x * x * 0.5 + x * x * x / 6.0 + x * x * x * x / 24.0
+    } else {
+        x.exp() - 1.0
+    }
+}
+
 impl FlingMotion {
     pub fn new(from: f32, v0: f32, tau: f32, start_s: f64) -> Self {
-        let tau = if tau <= 0.0 { DEFAULT_FLING_TAU } else { tau };
+        // 非有限输入回退：NaN 不满足 <=0 判断、+Inf 也不满足，若不显式处理
+        // 会经 exp/乘法传播出 NaN。与 gox-core NewFlingMotion 对齐。
+        let tau = if tau <= 0.0 || !tau.is_finite() { DEFAULT_FLING_TAU } else { tau };
+        let from = if from.is_finite() { from } else { 0.0 };
+        let v0 = if v0.is_finite() { v0 } else { 0.0 };
+        let start_s = if start_s.is_finite() { start_s } else { 0.0 };
         FlingMotion { from, v0, tau, start_s }
     }
 
@@ -36,7 +53,9 @@ impl FlingMotion {
         if t < 0.0 { t = 0.0; }
         let decay = (-t / self.tau as f64).exp() as f32;
         let v = self.v0 * decay;
-        let pos = self.from + self.v0 * self.tau * (1.0 - decay);
+        // -expm1(-t/tau) 代替 1-exp：小 t 下保持相对精度，语义对齐 gox-core
+        // 的 math.Expm1（见本文件 expm1 辅助函数）。
+        let pos = self.from + self.v0 * self.tau * (-expm1(-t / self.tau as f64) as f32);
         if v.abs() < FLING_STOP_VEL {
             return (pos, 0.0, true);
         }
@@ -50,8 +69,9 @@ pub const RUBBER_CONSTANT: f32 = 0.55;
 /// 把越界位移 x（px，正值）压缩为显示位移：(c·x)/(c+x)，c=RUBBER_CONSTANT·extent。
 /// x<=0 返回 0；extent<=0 时按 1 处理避免除零。
 pub fn rubber_band(x: f32, extent: f32) -> f32 {
-    if x <= 0.0 { return 0.0; }
-    let extent = if extent <= 0.0 { 1.0 } else { extent };
+    if x <= 0.0 || x.is_nan() { return 0.0; }
+    // extent 非有限回退到 1，避免 c=Inf 时 c/x=Inf、Inf/Inf=NaN。
+    let extent = if extent <= 0.0 || !extent.is_finite() { 1.0 } else { extent };
     let c = RUBBER_CONSTANT * extent;
     // 等价变形 c/(1+c/x)：x 极大时 c*x 会溢出成 Inf，此式稳定收敛到 c。
     c / (1.0 + c / x)
@@ -290,6 +310,31 @@ mod tests {
         let (p, v, settled) = m.sample(0.0);
         assert!((p - 10.0).abs() < 1e-6, "极小初速起点跳变: {p}");
         assert!(settled && v == 0.0);
+    }
+
+    /// 非有限输入必须安全回退，不得产生 NaN/Inf。
+    /// 与 gox-core TestAudit_FlingNonFiniteInputs / RubberBandNonFiniteExtent 对拍。
+    #[test]
+    fn non_finite_inputs_safe() {
+        let nan = f32::NAN;
+        let inf = f32::INFINITY;
+        for (from, v0, tau, start) in [
+            (0.0, 1000.0, nan, 0.0),
+            (0.0, 1000.0, inf, 0.0),
+            (nan, 1000.0, 0.33, 0.0),
+            (inf, 1000.0, 0.33, 0.0),
+            (0.0, nan, 0.33, 0.0),
+            (0.0, inf, 0.33, 0.0),
+            (0.0, 1000.0, 0.33, nan),
+        ] {
+            let m = FlingMotion::new(from, v0, tau, start as f64);
+            let (p, v, _) = m.sample(0.1);
+            assert!(p.is_finite() && v.is_finite(), "非有限输出 p={p} v={v}");
+        }
+        for extent in [inf, nan] {
+            let got = rubber_band(100.0, extent);
+            assert!(got.is_finite(), "extent={extent} 产生 {got}");
+        }
     }
 
     /// 橡皮筋极大输入不得溢出成 Inf，应饱和到 c。

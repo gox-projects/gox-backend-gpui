@@ -15,8 +15,24 @@ pub struct SpringSpec {
 }
 
 impl SpringSpec {
+    /// 各字段有限且满足正数约束。+Inf 满足 >0/>=0，必须显式排除，否则
+    /// ω0=sqrt(k/m) 变 Inf、cos(Inf*t)=NaN 污染整条曲线。
     pub fn valid(self) -> bool {
         self.stiffness > 0.0 && self.damping >= 0.0 && self.mass > 0.0
+            && self.stiffness.is_finite() && self.damping.is_finite() && self.mass.is_finite()
+    }
+    /// 派生量校验：valid() 只保证字段本身有限，但 k·m 可下溢成 0（ζ=c/0=Inf）、
+    /// ζ² 可上溢成 Inf（极端阻尼），二者都会让解析解产生 NaN。与 gox-core
+    /// springSpecNumericallySafe 对齐。
+    fn numerically_safe(self) -> bool {
+        if !self.valid() {
+            return false;
+        }
+        let km = self.stiffness * self.mass;
+        let omega = self.omega0();
+        let zeta = self.zeta();
+        let zeta2 = zeta * zeta;
+        omega.is_finite() && zeta.is_finite() && zeta2.is_finite() && km.is_finite() && km > 0.0
     }
     fn omega0(self) -> f32 {
         (self.stiffness / self.mass).sqrt()
@@ -63,7 +79,7 @@ pub fn parse(input: &str) -> Option<SpringSpec> {
         damping: nums[1],
         mass: if parts.len() == 3 { nums[2] } else { 1.0 },
     };
-    if spec.valid() {
+    if spec.numerically_safe() {
         Some(spec)
     } else {
         None
@@ -82,7 +98,7 @@ pub struct SpringMotion {
 
 impl SpringMotion {
     pub fn new(spec: SpringSpec, from: f32, target: f32, v0: f32, start_s: f64) -> Self {
-        let spec = if spec.valid() { spec } else { preset("smooth").unwrap() };
+        let spec = if spec.numerically_safe() { spec } else { preset("smooth").unwrap() };
         SpringMotion { spec, from, target, v0, start_s }
     }
 
@@ -135,7 +151,13 @@ impl SpringMotion {
             u = (u0 + c * t as f32) * env;
             du = (c - omega * (u0 + c * t as f32)) * env;
         }
-        let scale = u0.abs().max(1.0);
+        // 相对本次运动实际幅度的静止阈值，而非把幅度下限钉死为 1（否则极小幅度
+        // 动画 t=0 即被误判静止、直接跳到目标）。数值下限 1e-12 仅防 u0/v0 同为 0。
+        // 与 gox-core SpringMotion.Sample 对齐。
+        let mut scale = u0.abs().max((v0.abs() / omega) as f32);
+        if scale < 1e-12 {
+            scale = 1e-12;
+        }
         let eps = 1e-4 * scale;
         if u.abs() <= eps && du.abs() <= eps {
             (self.target, 0.0, true)
@@ -197,5 +219,47 @@ mod tests {
         }
         let (p, _, _) = m.sample(1e9);
         assert!(p > 0.9, "极端过阻尼未趋近目标: p={p}");
+    }
+
+    /// Valid 必须排除 Inf/NaN，数值不安全 spec 不得进入解析解。
+    /// 与 gox-core TestAudit_SpringValidRejectsNonFinite / SpringFiniteExtremeNoNaN 对拍。
+    #[test]
+    fn valid_rejects_non_finite_and_unsafe() {
+        let inf = f32::INFINITY;
+        let nan = f32::NAN;
+        for s in [
+            SpringSpec { stiffness: inf, damping: 0.0, mass: 1.0 },
+            SpringSpec { stiffness: 100.0, damping: inf, mass: 1.0 },
+            SpringSpec { stiffness: 100.0, damping: 0.0, mass: inf },
+            SpringSpec { stiffness: nan, damping: 0.0, mass: 1.0 },
+        ] {
+            assert!(!s.valid(), "非有限 spec 不应 valid: {:?}", s);
+        }
+        assert!(parse("spring(Inf, 0, 1)").is_none());
+        // 极端有限值：派生量溢出时 new 回退到 smooth，采样不得产生 NaN。
+        for s in [
+            SpringSpec { stiffness: 1e30, damping: 1.0, mass: 1e30 },
+            SpringSpec { stiffness: 1e-30, damping: 1.0, mass: 1e-30 },
+            SpringSpec { stiffness: 1.0, damping: 1e30, mass: 1.0 },
+        ] {
+            let m = SpringMotion::new(s, 0.0, 1.0, 0.0, 0.0);
+            for t in [0.0, 0.01, 1.0, 100.0] {
+                let (p, v, _) = m.sample(t);
+                assert!(p.is_finite() && v.is_finite(), "spec={:?} t={t} 非有限: p={p} v={v}", s);
+            }
+        }
+    }
+
+    /// 极小幅度动画不得在 t=0 被判静止。
+    /// 与 gox-core TestAudit_SpringTinyAmplitudeNotSkipped 对拍。
+    #[test]
+    fn tiny_amplitude_not_skipped() {
+        let m = SpringMotion::new(preset("smooth").unwrap(), 0.0, 1e-5, 0.0, 0.0);
+        let (p, _, settled) = m.sample(0.0);
+        assert!(!settled, "极小幅度动画 t=0 被误判静止, p={p}");
+        assert!(p.abs() < 1e-9, "t=0 应仍在起点附近, p={p}");
+        let (p_end, _, settled_end) = m.sample(3.0);
+        assert!(settled_end, "长时间后应静止");
+        assert!((p_end - 1e-5).abs() < 1e-8, "收敛目标错误: {p_end}");
     }
 }
