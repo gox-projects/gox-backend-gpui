@@ -42,10 +42,24 @@ impl FlingMotion {
         let from = if from.is_finite() { from } else { 0.0 };
         let v0 = if v0.is_finite() { v0 } else { 0.0 };
         let start_s = if start_s.is_finite() { start_s } else { 0.0 };
-        // v0、tau 各自有限但乘积可溢出成 Inf（位移公式 v0·tau·(1-e^-t/τ) 得 Inf）。
-        // 把 v0 钳到「与 tau 相乘仍有限」的最大量级，保留方向。与 gox-core 对齐。
-        let v0 = if !((v0 * tau).is_finite()) && v0 != 0.0 {
-            f32::copysign(f32::MAX / tau, v0)
+        // 约束总位移 |v0*tau| 不超过 f32::MAX - |from|（保守取最坏同向情况，
+        // 留 1e-7 相对余量），保证最终位置 from + v0·tau·(1-e^-t/τ) 有限。
+        // 与 gox-core NewFlingMotion 对齐。
+        let v0 = if v0 != 0.0 {
+            let mut max_disp = f32::MAX - from.abs();
+            if max_disp < 0.0 { max_disp = 0.0; }
+            max_disp *= 1.0 - 1e-7;
+            let disp = v0 * tau;
+            if !disp.is_finite() || disp.abs() > max_disp {
+                let safe_v0 = max_disp / tau;
+                if safe_v0.is_finite() {
+                    f32::copysign(safe_v0, v0)
+                } else {
+                    v0
+                }
+            } else {
+                v0
+            }
         } else {
             v0
         };
@@ -390,6 +404,14 @@ mod tests {
         for now in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let (p, v, _) = m.sample(now);
             assert!(p.is_finite() && v.is_finite(), "非有限时间 {now} 非有限: p={p} v={v}");
+        }
+        // 第二轮复核 #3：from + v0*tau 最终位置溢出（大正数/大负数起点）。
+        for (from, v0, tau) in [(1e30, 1e30, 2.0), (-1e30, -1e30, 2.0), (1e30, 1e30, 0.33)] {
+            let m = FlingMotion::new(from, v0, tau, 0.0);
+            for t in [0.0, 0.1, 1.0, 100.0] {
+                let (p, v, _) = m.sample(t);
+                assert!(p.is_finite() && v.is_finite(), "最终位置溢出 t={t} 非有限: p={p} v={v}");
+            }
         }
     }
 }

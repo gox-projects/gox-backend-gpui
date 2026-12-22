@@ -34,8 +34,9 @@ impl SpringSpec {
         let zeta2 = zeta * zeta;
         // k/m 下溢成 0 时 omega=0 本身有限，但欠阻尼 wd=0 会除零得 NaN。
         // 与 gox-core springSpecNumericallySafe 对齐：要求 omega>0。
+        let a = zeta * omega;
         omega > 0.0 && omega.is_finite() && zeta.is_finite() && zeta2.is_finite()
-            && km.is_finite() && km > 0.0
+            && a.is_finite() && km.is_finite() && km > 0.0
     }
     fn omega0(self) -> f32 {
         (self.stiffness / self.mass).sqrt()
@@ -107,6 +108,17 @@ impl SpringMotion {
         let target = if target.is_finite() { target } else { 0.0 };
         let v0 = if v0.is_finite() { v0 } else { 0.0 };
         let start_s = if start_s.is_finite() { start_s } else { 0.0 };
+        // 有限输入之间的派生量也可能溢出（from-target、a*u0、v0+a*u0 等），
+        // 与 gox-core NewSpringMotion 一致地回退到静止态。
+        let omega = spec.omega0();
+        let a = spec.zeta() * omega;
+        let u0 = from - target;
+        let derived = [u0, a * u0, v0 + a * u0, omega * u0, v0 + omega * u0];
+        let (from, target, v0) = if derived.iter().any(|x| !x.is_finite()) {
+            (0.0, 0.0, 0.0)
+        } else {
+            (from, target, v0)
+        };
         SpringMotion { spec, from, target, v0, start_s }
     }
 
@@ -126,6 +138,10 @@ impl SpringMotion {
         }
         let omega = self.spec.omega0();
         let zeta = self.spec.zeta();
+        // omega*t 溢出时弹簧早已衰减，直接返回收敛态。与 gox-core Sample 对齐。
+        if !(omega as f64 * t).is_finite() {
+            return (self.target, 0.0, true);
+        }
         let u0 = self.from - self.target;
         let v0 = self.v0;
         let (u, du): (f32, f32);
@@ -169,10 +185,15 @@ impl SpringMotion {
             scale = 1e-12;
         }
         let eps = 1e-4 * scale;
+        // 最终位置/速度兜底：任一非有限则一致回退到收敛态。
+        let pos = self.target + u;
+        if !pos.is_finite() || !du.is_finite() {
+            return (self.target, 0.0, true);
+        }
         if u.abs() <= eps && du.abs() <= eps {
             (self.target, 0.0, true)
         } else {
-            (self.target + u, du, false)
+            (pos, du, false)
         }
     }
 }
@@ -302,6 +323,19 @@ mod tests {
         for now in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let (p, v, _) = m.sample(now);
             assert!(p.is_finite() && v.is_finite(), "非有限时间 {now} 非有限: p={p} v={v}");
+        }
+        // 第二轮复核 #4：有限输入之间派生量溢出（u0、v0+a*u0、最终位置/速度、omega*t）。
+        for (from, target, v0, now) in [
+            (1e30, -1e30, 0.0, 0.0),
+            (1e30, -1e30, 1e30, 0.0),
+            (1e30, 1e30, 1e30, 0.0),
+            (0.0, 1.0, 0.0, 1e30),
+        ] {
+            let m = SpringMotion::new(spec, from, target, v0, now);
+            for t in [0.0, 0.1, 1.0, 100.0] {
+                let (p, v, _) = m.sample(t);
+                assert!(p.is_finite() && v.is_finite(), "派生量溢出 t={t} 非有限: p={p} v={v}");
+            }
         }
     }
 }
