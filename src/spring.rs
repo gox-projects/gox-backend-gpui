@@ -32,7 +32,10 @@ impl SpringSpec {
         let omega = self.omega0();
         let zeta = self.zeta();
         let zeta2 = zeta * zeta;
-        omega.is_finite() && zeta.is_finite() && zeta2.is_finite() && km.is_finite() && km > 0.0
+        // k/m 下溢成 0 时 omega=0 本身有限，但欠阻尼 wd=0 会除零得 NaN。
+        // 与 gox-core springSpecNumericallySafe 对齐：要求 omega>0。
+        omega > 0.0 && omega.is_finite() && zeta.is_finite() && zeta2.is_finite()
+            && km.is_finite() && km > 0.0
     }
     fn omega0(self) -> f32 {
         (self.stiffness / self.mass).sqrt()
@@ -99,6 +102,11 @@ pub struct SpringMotion {
 impl SpringMotion {
     pub fn new(spec: SpringSpec, from: f32, target: f32, v0: f32, start_s: f64) -> Self {
         let spec = if spec.numerically_safe() { spec } else { preset("smooth").unwrap() };
+        // 非有限运动学输入回退到 0，与 gox-core NewSpringMotion / 本后端 FlingMotion 对齐。
+        let from = if from.is_finite() { from } else { 0.0 };
+        let target = if target.is_finite() { target } else { 0.0 };
+        let v0 = if v0.is_finite() { v0 } else { 0.0 };
+        let start_s = if start_s.is_finite() { start_s } else { 0.0 };
         SpringMotion { spec, from, target, v0, start_s }
     }
 
@@ -110,6 +118,8 @@ impl SpringMotion {
 
     /// 解析解采样，返回 (位置, 速度, 已静止)。与 Go 版 scene.SpringMotion.Sample 对等。
     pub fn sample(&self, now_s: f64) -> (f32, f32, bool) {
+        // 非有限时间输入退化为起始时刻取初态，避免污染曲线。与 gox-core 对齐。
+        let now_s = if now_s.is_finite() { now_s } else { self.start_s };
         let mut t = now_s - self.start_s;
         if t < 0.0 {
             t = 0.0;
@@ -261,5 +271,37 @@ mod tests {
         let (p_end, _, settled_end) = m.sample(3.0);
         assert!(settled_end, "长时间后应静止");
         assert!((p_end - 1e-5).abs() < 1e-8, "收敛目标错误: {p_end}");
+    }
+
+    /// 评审 P2-#12：omega=0 下溢（k 极小/m 极大）、非有限运动学输入、非有限时间
+    /// 输入都不得污染采样。与 gox-core physics_extreme_test.go 对拍。
+    #[test]
+    fn extreme_numeric_inputs_stay_finite() {
+        // omega=0 下溢：numerically_safe 应拒绝，new 回退 smooth。
+        let underflow = SpringSpec { stiffness: f32::from_bits(1), damping: 0.0, mass: 1e30 };
+        assert!(!underflow.numerically_safe(), "omega=0 下溢 spec 必须被拒绝");
+        let m = SpringMotion::new(underflow, 0.0, 1.0, 0.0, 0.0);
+        for t in [0.0, 0.01, 1.0] {
+            let (p, v, _) = m.sample(t);
+            assert!(p.is_finite() && v.is_finite(), "omega=0 下溢 t={t} 非有限: p={p} v={v}");
+        }
+        // 非有限运动学输入回退 0 + 非有限时间取初态。
+        let spec = preset("snappy").unwrap();
+        for (from, target, v0, now) in [
+            (f32::INFINITY, 1.0, 0.0, 0.0),
+            (0.0, f32::NAN, 0.0, 0.0),
+            (0.0, 1.0, f32::INFINITY, 0.0),
+        ] {
+            let m = SpringMotion::new(spec, from, target, v0, now);
+            for t in [0.0, 0.1, 1.0] {
+                let (p, v, _) = m.sample(t);
+                assert!(p.is_finite() && v.is_finite(), "非有限输入 t={t} 非有限: p={p} v={v}");
+            }
+        }
+        let m = SpringMotion::new(spec, 0.0, 1.0, 0.0, 0.0);
+        for now in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let (p, v, _) = m.sample(now);
+            assert!(p.is_finite() && v.is_finite(), "非有限时间 {now} 非有限: p={p} v={v}");
+        }
     }
 }

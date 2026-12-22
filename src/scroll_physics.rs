@@ -42,6 +42,13 @@ impl FlingMotion {
         let from = if from.is_finite() { from } else { 0.0 };
         let v0 = if v0.is_finite() { v0 } else { 0.0 };
         let start_s = if start_s.is_finite() { start_s } else { 0.0 };
+        // v0、tau 各自有限但乘积可溢出成 Inf（位移公式 v0·tau·(1-e^-t/τ) 得 Inf）。
+        // 把 v0 钳到「与 tau 相乘仍有限」的最大量级，保留方向。与 gox-core 对齐。
+        let v0 = if !((v0 * tau).is_finite()) && v0 != 0.0 {
+            f32::copysign(f32::MAX / tau, v0)
+        } else {
+            v0
+        };
         FlingMotion { from, v0, tau, start_s }
     }
 
@@ -49,6 +56,8 @@ impl FlingMotion {
     /// 当前解析值而非直接跳到渐近终点——后者会造成 v_stop*tau 的可见跳变。
     /// 与 gox-core/runtime/scene/scroll_physics.go 逐行对齐。
     pub fn sample(&self, now_s: f64) -> (f32, f32, bool) {
+        // 非有限时间输入退化为起始时刻取初态，避免污染曲线。与 gox-core 对齐。
+        let now_s = if now_s.is_finite() { now_s } else { self.start_s };
         let mut t = now_s - self.start_s;
         if t < 0.0 { t = 0.0; }
         let decay = (-t / self.tau as f64).exp() as f32;
@@ -366,5 +375,21 @@ mod tests {
         s.kick(-30.0, hit_t); // 用户反向滚动
         assert!(s.rebound.is_none(), "再次滚动应取消回弹");
         assert!(s.vel < 0.0, "反向滚动速度应为负: {}", s.vel);
+    }
+
+    /// 评审 P2-#12：v0*tau 溢出与非有限时间输入不得产生 NaN/Inf。
+    /// 与 gox-core physics_extreme_test.go 对拍。
+    #[test]
+    fn extreme_numeric_inputs_stay_finite() {
+        let m = FlingMotion::new(0.0, 1e30, 1e30, 0.0);
+        for t in [0.0, 0.1, 1.0] {
+            let (p, v, _) = m.sample(t);
+            assert!(p.is_finite() && v.is_finite(), "v0*tau 溢出 t={t} 非有限: p={p} v={v}");
+        }
+        let m = FlingMotion::new(0.0, 1000.0, DEFAULT_FLING_TAU, 0.0);
+        for now in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let (p, v, _) = m.sample(now);
+            assert!(p.is_finite() && v.is_finite(), "非有限时间 {now} 非有限: p={p} v={v}");
+        }
     }
 }
