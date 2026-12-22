@@ -114,10 +114,13 @@ impl SpringMotion {
             u = env * (u0 * c + b * s);
             du = env * (v0 * c + (-a * b - u0 * wd) * s);
         } else if zeta > 1.0 + EPS {
-            // 过阻尼
+            // 过阻尼。快根用 1/(zeta+root) 求：zeta-root 在 zeta 很大时会因
+            // sqrt(zeta^2-1) 舍入到 zeta 而灾难性抵消成 0，使慢根错误地变成
+            // 0、位置永远卡在起点。数学上 zeta-root = 1/(zeta+root)。
             let root = (zeta * zeta - 1.0).sqrt();
-            let r1 = -omega * (zeta - root);
-            let r2 = -omega * (zeta + root);
+            let sum = zeta + root;
+            let r1 = -omega / sum;
+            let r2 = -omega * sum;
             let den = r1 - r2;
             let c1 = (v0 - r2 * u0) / den;
             let c2 = (u0 * r1 - v0) / den;
@@ -178,5 +181,21 @@ mod tests {
         let (p2, v2, _) = m2.sample(0.12);
         assert!((p1 - p2).abs() < 1e-6, "位置不连续 {} {}", p1, p2);
         assert!((v1 - v2).abs() < 1e-6, "速度不连续 {} {}", p1, p2);
+    }
+
+    /// 极端过阻尼（zeta=1e8）不得因 zeta-root 抵消而卡死在起点。
+    /// 与 gox-core TestSpringOverdampedExtremeZeta 对拍。
+    #[test]
+    fn overdamped_extreme_zeta_converges() {
+        let spec = SpringSpec { stiffness: 1.0, damping: 2e8, mass: 1.0 };
+        assert!((spec.zeta() - 1e8).abs() < 1.0);
+        let m = SpringMotion::new(spec, 0.0, 1.0, 0.0, 0.0);
+        for t in [1e6, 1e8, 1e9] {
+            let (p, v, _) = m.sample(t);
+            assert!(p.is_finite() && v.is_finite(), "t={t} 非有限: p={p} v={v}");
+            assert!(p > 0.0, "极端过阻尼卡死在起点: t={t} p={p}");
+        }
+        let (p, _, _) = m.sample(1e9);
+        assert!(p > 0.9, "极端过阻尼未趋近目标: p={p}");
     }
 }
