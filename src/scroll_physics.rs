@@ -42,20 +42,24 @@ impl FlingMotion {
         let from = if from.is_finite() { from } else { 0.0 };
         let v0 = if v0.is_finite() { v0 } else { 0.0 };
         let start_s = if start_s.is_finite() { start_s } else { 0.0 };
-        // 约束总位移 |v0*tau| 不超过 f32::MAX - |from|（保守取最坏同向情况，
-        // 留 1e-7 相对余量），保证最终位置 from + v0·tau·(1-e^-t/τ) 有限。
+        // 第三轮复核 #5：不能按「最坏同向」一概钳制——反向运动时渐近终点
+        // from+v0*tau 可能完全可表示，保守钳制会改变运动轨迹。用 mul_add(FMA)
+        // 一次舍入求渐近终点，仅当结果真正不可表示时才按运动方向反推最大安全初速。
         // 与 gox-core NewFlingMotion 对齐。
         let v0 = if v0 != 0.0 {
-            let mut max_disp = f32::MAX - from.abs();
-            if max_disp < 0.0 { max_disp = 0.0; }
-            max_disp *= 1.0 - 1e-7;
-            let disp = v0 * tau;
-            if !disp.is_finite() || disp.abs() > max_disp {
-                let safe_v0 = max_disp / tau;
+            let end_pos = v0.mul_add(tau, from);
+            if !end_pos.is_finite() {
+                let end_cap = f32::copysign(f32::MAX, v0);
+                let safe_v0 = end_cap / tau - from / tau;
                 if safe_v0.is_finite() {
-                    f32::copysign(safe_v0, v0)
+                    f32::copysign(safe_v0.abs() * (1.0 - 1e-7), v0)
                 } else {
-                    v0
+                    let mut v = v0;
+                    while v != 0.0 {
+                        if v.mul_add(tau, from).is_finite() { break; }
+                        v *= 0.5;
+                    }
+                    v
                 }
             } else {
                 v0
@@ -78,7 +82,10 @@ impl FlingMotion {
         let v = self.v0 * decay;
         // -expm1(-t/tau) 代替 1-exp：小 t 下保持相对精度，语义对齐 gox-core
         // 的 math.Expm1（见本文件 expm1 辅助函数）。
-        let pos = self.from + self.v0 * self.tau * (-expm1(-t / self.tau as f64) as f32);
+        // mul_add(FMA) 计算 from + v0*(tau*factor)：即便中间乘积超出 f32 范围，
+        // 只要最终位置可表示（如反向大位移）仍得有限结果，避免误截断。
+        let factor = -expm1(-t / self.tau as f64) as f32;
+        let pos = self.v0.mul_add(self.tau * factor, self.from);
         if v.abs() < FLING_STOP_VEL {
             return (pos, 0.0, true);
         }
@@ -413,5 +420,20 @@ mod tests {
                 assert!(p.is_finite() && v.is_finite(), "最终位置溢出 t={t} 非有限: p={p} v={v}");
             }
         }
+    }
+
+    /// 第三轮复核 #5：反向运动渐近终点可表示时不得被过度钳制。
+    /// 与 gox-core physics_semantics_test.go 对拍。
+    #[test]
+    fn reverse_motion_not_over_clamped() {
+        let m = FlingMotion::new(1e30, -1e30, 2.0, 0.0);
+        let (p, _, _) = m.sample(100.0);
+        assert!(p.is_finite(), "反向运动位置非有限: p={p}");
+        assert!((p - (-1e30)).abs() / 1e30 < 1e-4,
+            "反向运动渐近位置应约 -1e30（未被过度钳制），实际 {p}");
+        let m2 = FlingMotion::new(-1e30, 1e30, 2.0, 0.0);
+        let (p2, _, _) = m2.sample(100.0);
+        assert!((p2 - 1e30).abs() / 1e30 < 1e-4,
+            "对称反向运动渐近位置应约 1e30，实际 {p2}");
     }
 }

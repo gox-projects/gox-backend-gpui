@@ -14,6 +14,15 @@ pub struct SpringSpec {
     pub mass: f32,
 }
 
+/// sinc 返回 sin(x)/x，|x| 极小时用泰勒展开 1 - x²/6 避免 0/0 与精度损失。
+fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-4 {
+        1.0 - x * x / 6.0
+    } else {
+        x.sin() / x
+    }
+}
+
 impl SpringSpec {
     /// 各字段有限且满足正数约束。+Inf 满足 >0/>=0，必须显式排除，否则
     /// ω0=sqrt(k/m) 变 Inf、cos(Inf*t)=NaN 污染整条曲线。
@@ -108,16 +117,17 @@ impl SpringMotion {
         let target = if target.is_finite() { target } else { 0.0 };
         let v0 = if v0.is_finite() { v0 } else { 0.0 };
         let start_s = if start_s.is_finite() { start_s } else { 0.0 };
-        // 有限输入之间的派生量也可能溢出（from-target、a*u0、v0+a*u0 等），
-        // 与 gox-core NewSpringMotion 一致地回退到静止态。
+        // 有限输入之间的派生量也可能溢出（from-target、a*u0、v0+a*u0 等）。
+        // 第三轮复核 #3：数值保护不得改变用户指定的 target，回退为 from=target,
+        // v0=0（从目标位置静止起步），与 gox-core NewSpringMotion 对齐。
         let omega = spec.omega0();
         let a = spec.zeta() * omega;
         let u0 = from - target;
         let derived = [u0, a * u0, v0 + a * u0, omega * u0, v0 + omega * u0];
-        let (from, target, v0) = if derived.iter().any(|x| !x.is_finite()) {
-            (0.0, 0.0, 0.0)
+        let (from, v0) = if derived.iter().any(|x| !x.is_finite()) {
+            (target, 0.0)
         } else {
-            (from, target, v0)
+            (from, v0)
         };
         SpringMotion { spec, from, target, v0, start_s }
     }
@@ -138,23 +148,34 @@ impl SpringMotion {
         }
         let omega = self.spec.omega0();
         let zeta = self.spec.zeta();
-        // omega*t 溢出时弹簧早已衰减，直接返回收敛态。与 gox-core Sample 对齐。
+        // 第三轮复核 #4：omega*t 溢出须区分有阻尼衰减完毕与无阻尼无法计算相位。
+        // 有阻尼且 a*t 足够大（exp(-a*t)→0）时收敛到 target；无阻尼（Damping=0）
+        // 或衰减不足时保留初态、不谎称收敛。与 gox-core Sample 对齐。
         if !(omega as f64 * t).is_finite() {
-            return (self.target, 0.0, true);
+            let a = (zeta * omega) as f64;
+            if a > 0.0 && (a * t).is_finite() && a * t > 40.0 {
+                return (self.target, 0.0, true);
+            }
+            return (self.from, self.v0, false);
         }
         let u0 = self.from - self.target;
         let v0 = self.v0;
         let (u, du): (f32, f32);
         const EPS: f32 = 1e-6;
         if zeta < 1.0 - EPS {
-            // 欠阻尼
+            // 欠阻尼：用 B*S 替代 (B/wd)*sin(x)，S=t*sinc(x)=sin(x)/wd，
+            // 消除 wd 极小时 b=(v0+a*u0)/wd 溢出导致 t=0 丢失初速。与 gox-core 对齐。
             let wd = omega * (1.0 - zeta * zeta).sqrt();
             let a = zeta * omega;
-            let b = (v0 + a * u0) / wd;
+            let x = wd as f64 * t;
             let env = (-a as f64 * t).exp() as f32;
-            let (c, s) = ((wd as f64 * t).cos() as f32, (wd as f64 * t).sin() as f32);
-            u = env * (u0 * c + b * s);
-            du = env * (v0 * c + (-a * b - u0 * wd) * s);
+            let c = x.cos() as f32;
+            let s = x.sin() as f32;
+            let B = v0 + a * u0;
+            let S = (t * sinc(x) as f64) as f32;
+            let BS = B * S;
+            u = env * (u0 * c + BS);
+            du = env * (v0 * c - a * BS - u0 * (wd * s));
         } else if zeta > 1.0 + EPS {
             // 过阻尼。快根用 1/(zeta+root) 求：zeta-root 在 zeta 很大时会因
             // sqrt(zeta^2-1) 舍入到 zeta 而灾难性抵消成 0，使慢根错误地变成
@@ -181,6 +202,11 @@ impl SpringMotion {
         // 动画 t=0 即被误判静止、直接跳到目标）。数值下限 1e-12 仅防 u0/v0 同为 0。
         // 与 gox-core SpringMotion.Sample 对齐。
         let mut scale = u0.abs().max((v0.abs() / omega) as f32);
+        // 第三轮复核 #2：尺度溢出（极小 omega 配极大 v0）时不得放任 eps=Inf，
+        // 否则任意有限速度都会被误判为已静止；退到数值下限回到严格判据。
+        if !scale.is_finite() {
+            scale = 0.0;
+        }
         if scale < 1e-12 {
             scale = 1e-12;
         }
@@ -337,5 +363,35 @@ mod tests {
                 assert!(p.is_finite() && v.is_finite(), "派生量溢出 t={t} 非有限: p={p} v={v}");
             }
         }
+    }
+
+    /// 第三轮复核 #2-#4：数值保护不得破坏物理语义，与 gox-core
+    /// physics_semantics_test.go 对拍。
+    #[test]
+    fn numeric_guards_preserve_semantics() {
+        // #2 欠阻尼 b=(v0+a*u0)/wd 溢出时 t=0 应保留初速。
+        let soft = SpringSpec { stiffness: 1e-20, damping: 0.0, mass: 1.0 };
+        let m = SpringMotion::new(soft, 0.0, 0.0, 1e30, 0.0);
+        let (p, v, settled) = m.sample(0.0);
+        assert!(p.is_finite() && v.is_finite(), "欠阻尼 t=0 非有限: p={p} v={v}");
+        assert!(!settled, "t=0 带初速不应判定已静止");
+        assert!((v - 1e30).abs() / 1e30 < 1e-4, "t=0 应保留初速 1e30: v={v}");
+
+        // #3 派生量溢出回退应保留 target（from=target, v0=0）。
+        let spec = preset("snappy").unwrap();
+        let m = SpringMotion::new(spec, f32::MAX, -f32::MAX, 0.0, 0.0);
+        let (p, v, settled) = m.sample(0.0);
+        assert!(p == -f32::MAX && v == 0.0 && settled,
+            "回退应保留 target=-f32::MAX 并静止: p={p} v={v} settled={settled}");
+
+        // #4 无阻尼弹簧超大时间不得判定已收敛；有阻尼应正常收敛。
+        let undamped = SpringSpec { stiffness: 1e30, damping: 0.0, mass: 1.0 };
+        let m = SpringMotion::new(undamped, 0.0, 1.0, 0.0, 0.0);
+        let (p, v, settled) = m.sample(1e300);
+        assert!(p.is_finite() && v.is_finite(), "无阻尼超大时间非有限: p={p} v={v}");
+        assert!(!settled, "无阻尼弹簧永不衰减，不得判定已收敛");
+        let damped = SpringMotion::new(spec, 0.0, 1.0, 0.0, 0.0);
+        let (p, _, settled) = damped.sample(1e300);
+        assert!(settled && (p - 1.0).abs() < 1e-6, "有阻尼超大时间应收敛到 1: p={p} settled={settled}");
     }
 }
